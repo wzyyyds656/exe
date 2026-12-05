@@ -1,22 +1,18 @@
-"""Windows desktop interface for safe batch file renaming."""
+"""Windows desktop interface for safe batch file renaming (PySide6)."""
 
 from __future__ import annotations
 
-import tkinter as tk
+import ctypes
+import os
+import sys
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from renamer import (
-    FIND_REPLACE,
-    MODES,
-    NUMBER,
-    PREFIX,
     READY,
-    SUFFIX,
-    UNCHANGED,
     FolderContents,
     PreviewEntry,
-    RenameOptions,
     RenamePair,
     RenameTransactionError,
     apply_preview,
@@ -24,317 +20,336 @@ from renamer import (
     read_folder,
     undo_rename,
 )
-from windows_drop import enable_folder_drop
+from ui_theme import APP_VERSION, build_stylesheet, get_theme
+from ui_widgets import PreviewPanel, RulePanel
 
 
-class FileRenamerApp:
-    BG = "#f3f6fa"
-    INK = "#17324d"
-    MUTED = "#64758a"
-    BLUE = "#2463eb"
-    RED = "#b42318"
+def _enable_windows_high_dpi() -> None:
+    if os.name != "nt":
+        return
+    try:
+        # Per-Monitor DPI Aware v2 (-4) for sharp text on Windows 10/11 displays.
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            pass
 
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("文件批量重命名")
-        self.root.geometry("1020x650")
-        self.root.minsize(800, 520)
-        self.root.configure(bg=self.BG)
 
-        self.folder = tk.StringVar()
-        self.rule = tk.StringVar(value=FIND_REPLACE)
-        self.find_text = tk.StringVar()
-        self.replace_text = tk.StringVar()
-        self.rule_text = tk.StringVar()
-        self.start_number = tk.StringVar(value="1")
-        self.number_width = tk.StringVar(value="3")
-        self.separator = tk.StringVar(value="_")
-        self.keep_original = tk.BooleanVar(value=True)
-        self.status = tk.StringVar(value="选择或拖入文件夹后，先检查改名预览。")
-        self.summary = tk.StringVar(value="尚未选择文件夹")
+def _first_dropped_folder(mime_data: QtCore.QMimeData) -> Path | None:
+    if not mime_data.hasUrls():
+        return None
+    for url in mime_data.urls():
+        if url.isLocalFile():
+            candidate = Path(url.toLocalFile())
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+class FileRenamerWindow(QtWidgets.QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("文件批量重命名")
+        self.resize(1040, 680)
+        self.setMinimumSize(820, 560)
+        self.setAcceptDrops(True)
+
+        self._dark_mode = False
+        self._theme = get_theme(self._dark_mode)
         self.contents: FolderContents | None = None
         self.entries: list[PreviewEntry] = []
         self.last_rename: list[RenamePair] | None = None
-        self.preview_job: str | None = None
-        self.drop_adapter = None
         self.busy = False
 
-        self._build_styles()
-        self._build_ui()
-        self._watch_inputs()
-        self._show_rule_controls()
-        self.root.protocol("WM_DELETE_WINDOW", self._close)
-        self.root.update_idletasks()
-        try:
-            self.drop_adapter = enable_folder_drop(self.root, self._drop_folder)
-        except (OSError, AttributeError) as error:
-            self.status.set(f"拖放初始化失败，可使用“选择文件夹”。{error}")
+        self._preview_timer = QtCore.QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self._refresh_preview)
 
-    def _build_styles(self) -> None:
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("TFrame", background=self.BG)
-        style.configure("Card.TFrame", background="#ffffff")
-        style.configure("TLabel", background=self.BG, foreground=self.INK, font=("Microsoft YaHei UI", 10))
-        style.configure("Card.TLabel", background="#ffffff", foreground=self.INK, font=("Microsoft YaHei UI", 10))
-        style.configure("Muted.TLabel", background=self.BG, foreground=self.MUTED, font=("Microsoft YaHei UI", 9))
-        style.configure("CardMuted.TLabel", background="#ffffff", foreground=self.MUTED, font=("Microsoft YaHei UI", 9))
-        style.configure("Title.TLabel", background="#163451", foreground="#ffffff", font=("Microsoft YaHei UI", 21, "bold"))
-        style.configure("Section.TLabel", background="#ffffff", foreground=self.INK, font=("Microsoft YaHei UI", 11, "bold"))
-        style.configure("TButton", font=("Microsoft YaHei UI", 10), padding=(13, 8))
-        style.configure("Accent.TButton", background=self.BLUE, foreground="#ffffff", font=("Microsoft YaHei UI", 10, "bold"), padding=(18, 9))
-        style.map("Accent.TButton", background=[("active", "#174ec7"), ("disabled", "#9fb4df")])
-        style.configure("TEntry", padding=7, fieldbackground="#ffffff")
-        style.configure("TCombobox", padding=6, fieldbackground="#ffffff")
-        style.configure("Card.TCheckbutton", background="#ffffff", foreground=self.INK)
-        style.configure("Treeview", rowheight=30, font=("Microsoft YaHei UI", 9), background="#ffffff", fieldbackground="#ffffff")
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"), background="#edf2f8", foreground=self.INK, padding=8)
-        style.map("Treeview", background=[("selected", "#dceaff")], foreground=[("selected", self.INK)])
+        self._build_ui()
+        self._apply_theme()
+        self._refresh_preview()
 
     def _build_ui(self) -> None:
-        header = tk.Frame(self.root, bg="#163451", height=66)
-        header.pack(fill="x")
-        header.pack_propagate(False)
-        ttk.Label(header, text="文件批量重命名", style="Title.TLabel").pack(anchor="w", padx=28, pady=13)
+        central = QtWidgets.QWidget()
+        central.setObjectName("CentralRoot")
+        self.setCentralWidget(central)
 
-        body = ttk.Frame(self.root, padding=(22, 16, 22, 14))
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(2, weight=1)
+        root_layout = QtWidgets.QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        folder_card = ttk.Frame(body, style="Card.TFrame", padding=14)
-        folder_card.grid(row=0, column=0, sticky="ew", pady=(0, 11))
-        folder_card.columnconfigure(1, weight=1)
-        ttk.Label(folder_card, text="文件夹", style="Section.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 14))
-        self.folder_entry = ttk.Entry(folder_card, textvariable=self.folder, state="readonly")
-        self.folder_entry.grid(row=0, column=1, sticky="ew", padx=(0, 10))
-        ttk.Button(folder_card, text="选择文件夹", command=self._choose_folder).grid(row=0, column=2)
-        ttk.Button(folder_card, text="重新读取", command=self._load_folder).grid(row=0, column=3, padx=(8, 0))
-        ttk.Label(folder_card, text="支持从资源管理器拖入文件夹，只读取当前目录。", style="CardMuted.TLabel").grid(row=1, column=1, columnspan=3, sticky="w", pady=(7, 0))
+        root_layout.addWidget(self._build_header())
 
-        rule_card = ttk.Frame(body, style="Card.TFrame", padding=14)
-        rule_card.grid(row=1, column=0, sticky="ew", pady=(0, 11))
-        rule_card.columnconfigure(1, weight=1)
-        ttk.Label(rule_card, text="改名规则", style="Section.TLabel").grid(row=0, column=0, sticky="nw", padx=(0, 15), pady=(3, 0))
-        self.rule_combo = ttk.Combobox(rule_card, textvariable=self.rule, values=MODES, state="readonly", width=16)
-        self.rule_combo.grid(row=0, column=1, sticky="w")
+        body = QtWidgets.QWidget()
+        body_layout = QtWidgets.QVBoxLayout(body)
+        body_layout.setContentsMargins(22, 16, 22, 16)
+        body_layout.setSpacing(12)
 
-        self.find_frame = ttk.Frame(rule_card, style="Card.TFrame")
-        ttk.Label(self.find_frame, text="查找", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, 6))
-        ttk.Entry(self.find_frame, textvariable=self.find_text, width=20).grid(row=0, column=1, padx=(0, 13))
-        ttk.Label(self.find_frame, text="替换为", style="CardMuted.TLabel").grid(row=0, column=2, padx=(0, 6))
-        ttk.Entry(self.find_frame, textvariable=self.replace_text, width=20).grid(row=0, column=3)
+        body_layout.addWidget(self._build_folder_card())
 
-        self.text_frame = ttk.Frame(rule_card, style="Card.TFrame")
-        self.text_label = ttk.Label(self.text_frame, text="添加前缀", style="CardMuted.TLabel")
-        self.text_label.grid(row=0, column=0, padx=(0, 8))
-        ttk.Entry(self.text_frame, textvariable=self.rule_text, width=34).grid(row=0, column=1)
+        self.rule_panel = RulePanel(self._theme)
+        self.rule_panel.changed.connect(self._schedule_preview)
+        body_layout.addWidget(self.rule_panel)
 
-        self.sequence_frame = ttk.Frame(rule_card, style="Card.TFrame")
-        ttk.Label(self.sequence_frame, text="起始序号", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, 6))
-        ttk.Entry(self.sequence_frame, textvariable=self.start_number, width=7).grid(row=0, column=1, padx=(0, 12))
-        ttk.Label(self.sequence_frame, text="位数", style="CardMuted.TLabel").grid(row=0, column=2, padx=(0, 6))
-        ttk.Entry(self.sequence_frame, textvariable=self.number_width, width=5).grid(row=0, column=3, padx=(0, 12))
-        ttk.Label(self.sequence_frame, text="分隔符", style="CardMuted.TLabel").grid(row=0, column=4, padx=(0, 6))
-        ttk.Entry(self.sequence_frame, textvariable=self.separator, width=5).grid(row=0, column=5, padx=(0, 12))
-        ttk.Checkbutton(self.sequence_frame, text="保留原文件名", variable=self.keep_original, style="Card.TCheckbutton").grid(row=0, column=6)
+        self.preview_panel = PreviewPanel(self._theme)
+        body_layout.addWidget(self.preview_panel, 1)
 
-        self.rule_hint = ttk.Label(rule_card, text="查找和替换只处理扩展名前的文件名部分。", style="CardMuted.TLabel")
-        self.rule_hint.grid(row=2, column=1, sticky="w", pady=(9, 0))
-        self.rule_combo.bind("<<ComboboxSelected>>", self._show_rule_controls)
+        body_layout.addLayout(self._build_bottom_bar())
+        root_layout.addWidget(body, 1)
 
-        preview_card = ttk.Frame(body, style="Card.TFrame", padding=11)
-        preview_card.grid(row=2, column=0, sticky="nsew", pady=(0, 11))
-        preview_card.columnconfigure(0, weight=1)
-        preview_card.rowconfigure(1, weight=1)
-        top_line = ttk.Frame(preview_card, style="Card.TFrame")
-        top_line.grid(row=0, column=0, sticky="ew", pady=(0, 7))
-        ttk.Label(top_line, text="改名预览", style="Section.TLabel").pack(side="left")
-        ttk.Label(top_line, textvariable=self.summary, style="CardMuted.TLabel").pack(side="right")
+    def _build_header(self) -> QtWidgets.QFrame:
+        header = QtWidgets.QFrame()
+        header.setObjectName("HeaderBar")
+        header.setFixedHeight(64)
 
-        tree_frame = ttk.Frame(preview_card, style="Card.TFrame")
-        tree_frame.grid(row=1, column=0, sticky="nsew")
-        tree_frame.columnconfigure(0, weight=1)
-        tree_frame.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(tree_frame, columns=("old", "new", "state"), show="headings", selectmode="browse")
-        self.tree.heading("old", text="原文件名")
-        self.tree.heading("new", text="新文件名预览")
-        self.tree.heading("state", text="状态")
-        self.tree.column("old", width=350, minwidth=120)
-        self.tree.column("new", width=350, minwidth=120)
-        self.tree.column("state", width=96, minwidth=96, stretch=False, anchor="center")
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.tree.tag_configure("changed", foreground=self.INK)
-        self.tree.tag_configure("same", foreground=self.MUTED)
-        self.tree.tag_configure("problem", foreground=self.RED)
+        row = QtWidgets.QHBoxLayout(header)
+        row.setContentsMargins(24, 0, 24, 0)
+        row.setSpacing(10)
 
-        bottom = ttk.Frame(body)
-        bottom.grid(row=3, column=0, sticky="ew")
-        bottom.columnconfigure(0, weight=1)
-        ttk.Label(bottom, textvariable=self.status, style="Muted.TLabel").grid(row=0, column=0, sticky="w")
-        self.undo_button = ttk.Button(bottom, text="撤销上次改名", command=self._undo, state="disabled")
-        self.undo_button.grid(row=0, column=1, padx=(8, 10))
-        self.apply_button = ttk.Button(bottom, text="执行改名", style="Accent.TButton", command=self._apply, state="disabled")
-        self.apply_button.grid(row=0, column=2)
+        title = QtWidgets.QLabel("文件批量重命名")
+        title.setObjectName("AppTitle")
+        row.addWidget(title)
+        row.addStretch(1)
 
-    def _watch_inputs(self) -> None:
-        for variable in (
-            self.rule,
-            self.find_text,
-            self.replace_text,
-            self.rule_text,
-            self.start_number,
-            self.number_width,
-            self.separator,
-            self.keep_original,
-        ):
-            variable.trace_add("write", self._schedule_preview)
+        version_badge = QtWidgets.QLabel(APP_VERSION)
+        version_badge.setObjectName("VersionBadge")
+        version_badge.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        row.addWidget(version_badge, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-    def _schedule_preview(self, *_args) -> None:
-        self._cancel_preview()
-        self.apply_button.state(["disabled"])
-        self.preview_job = self.root.after(120, self._refresh_preview)
+        self.theme_button = QtWidgets.QPushButton("深色模式")
+        self.theme_button.setObjectName("ThemeToggle")
+        self.theme_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.theme_button.clicked.connect(self._toggle_theme)
+        row.addWidget(self.theme_button)
+        return header
 
-    def _cancel_preview(self) -> None:
-        if self.preview_job is not None:
-            self.root.after_cancel(self.preview_job)
-            self.preview_job = None
+    def _build_folder_card(self) -> QtWidgets.QFrame:
+        self.folder_card = QtWidgets.QFrame()
+        self.folder_card.setObjectName("Card")
 
-    def _show_rule_controls(self, _event=None) -> None:
-        self.find_frame.grid_remove()
-        self.text_frame.grid_remove()
-        self.sequence_frame.grid_remove()
-        mode = self.rule.get()
-        if mode == FIND_REPLACE:
-            self.find_frame.grid(row=1, column=1, sticky="w", pady=(11, 0))
-            self.rule_hint.configure(text="查找和替换只处理扩展名前的文件名部分。")
-        elif mode in (PREFIX, SUFFIX):
-            self.text_label.configure(text=mode)
-            self.text_frame.grid(row=1, column=1, sticky="w", pady=(11, 0))
-            self.rule_hint.configure(text="规则作用于文件名部分，扩展名保持不变。")
-        else:
-            self.sequence_frame.grid(row=1, column=1, sticky="w", pady=(11, 0))
-            self.rule_hint.configure(text="按文件名排序编号，支持前置编号或仅编号。")
-        self._schedule_preview()
+        layout = QtWidgets.QVBoxLayout(self.folder_card)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(8)
 
-    def _options(self) -> RenameOptions:
-        mode = self.rule.get()
-        if mode != NUMBER:
-            return RenameOptions(mode, self.find_text.get(), self.replace_text.get(), self.rule_text.get())
-        try:
-            start = int(self.start_number.get())
-            width = int(self.number_width.get())
-        except ValueError:
-            raise ValueError("请输入整数作为起始序号和位数。") from None
-        if start < 0 or not 1 <= width <= 12:
-            raise ValueError("起始序号至少为 0，位数需在 1 到 12 之间。")
-        return RenameOptions(
-            mode=mode,
-            start=start,
-            width=width,
-            separator=self.separator.get(),
-            keep_original=self.keep_original.get(),
-        )
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(10)
+
+        title = QtWidgets.QLabel("文件夹")
+        title.setObjectName("SectionTitle")
+        title.setFixedWidth(72)
+
+        self.folder_input = QtWidgets.QLineEdit()
+        self.folder_input.setReadOnly(True)
+        self.folder_input.setPlaceholderText("尚未选择文件夹，可点击右侧按钮或直接拖入")
+
+        self.choose_button = QtWidgets.QPushButton("选择文件夹")
+        self.choose_button.setObjectName("SecondaryButton")
+        self.choose_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.choose_button.clicked.connect(self._choose_folder)
+
+        self.reload_button = QtWidgets.QPushButton("重新读取")
+        self.reload_button.setObjectName("SecondaryButton")
+        self.reload_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.reload_button.clicked.connect(self._load_folder)
+
+        row.addWidget(title)
+        row.addWidget(self.folder_input, 1)
+        row.addWidget(self.choose_button)
+        row.addWidget(self.reload_button)
+        layout.addLayout(row)
+
+        hint_row = QtWidgets.QHBoxLayout()
+        hint_row.setSpacing(10)
+        spacer = QtWidgets.QWidget()
+        spacer.setFixedWidth(72)
+        hint = QtWidgets.QLabel("支持从资源管理器拖入文件夹，仅读取当前目录中的普通文件。")
+        hint.setObjectName("MutedText")
+        hint_row.addWidget(spacer)
+        hint_row.addWidget(hint, 1)
+        layout.addLayout(hint_row)
+        return self.folder_card
+
+    def _build_bottom_bar(self) -> QtWidgets.QHBoxLayout:
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(2, 4, 2, 0)
+        row.setSpacing(10)
+
+        self.status_label = QtWidgets.QLabel("选择或拖入文件夹后，先检查改名预览。")
+        self.status_label.setObjectName("MutedText")
+
+        self.undo_button = QtWidgets.QPushButton("撤销上次改名")
+        self.undo_button.setObjectName("SecondaryButton")
+        self.undo_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.undo_button.setEnabled(False)
+        self.undo_button.clicked.connect(self._undo)
+
+        self.apply_button = QtWidgets.QPushButton("执行改名")
+        self.apply_button.setObjectName("PrimaryButton")
+        self.apply_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.apply_button.setEnabled(False)
+        self.apply_button.clicked.connect(self._apply)
+
+        row.addWidget(self.status_label, 1)
+        row.addWidget(self.undo_button)
+        row.addWidget(self.apply_button)
+        return row
+
+    def _apply_theme(self) -> None:
+        self._theme = get_theme(self._dark_mode)
+        self.setStyleSheet(build_stylesheet(self._theme))
+        self.theme_button.setText("浅色模式" if self._dark_mode else "深色模式")
+        self.rule_panel.set_theme(self._theme)
+        self.preview_panel.set_theme(self._theme)
+
+    def _toggle_theme(self) -> None:
+        self._dark_mode = not self._dark_mode
+        self._apply_theme()
+
+    def _set_drag_highlight(self, active: bool) -> None:
+        self.folder_card.setProperty("dragActive", active)
+        self.folder_card.style().unpolish(self.folder_card)
+        self.folder_card.style().polish(self.folder_card)
+        self.preview_panel.set_drag_active(active)
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if not self.busy and _first_dropped_folder(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            self._set_drag_highlight(True)
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QtGui.QDragLeaveEvent) -> None:
+        self._set_drag_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        self._set_drag_highlight(False)
+        folder = _first_dropped_folder(event.mimeData())
+        if folder is not None and not self.busy:
+            event.acceptProposedAction()
+            self.load_folder_path(folder)
+            return
+        event.ignore()
+
+    def _schedule_preview(self) -> None:
+        self.apply_button.setEnabled(False)
+        self._preview_timer.start()
 
     def _choose_folder(self) -> None:
         if self.busy:
             return
         self.busy = True
         try:
-            folder = filedialog.askdirectory(
-                parent=self.root,
-                initialdir=self.folder.get() or None,
-                title="选择包含待改名文件的文件夹",
+            selected = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "选择包含待改名文件的文件夹",
+                self.folder_input.text() or "",
             )
         finally:
             self.busy = False
-        if folder:
-            self._drop_folder(Path(folder))
+        if selected:
+            self.load_folder_path(Path(selected))
 
-    def _drop_folder(self, folder: Path) -> None:
+    def load_folder_path(self, folder: Path) -> None:
         if self.busy:
             return
-        self.folder.set(str(folder))
+        self.folder_input.setText(str(folder))
         self._load_folder()
 
     def _read_selected_folder(self) -> str:
         self.contents = None
-        if not self.folder.get():
+        folder_text = self.folder_input.text().strip()
+        if not folder_text:
             return "请选择或拖入一个文件夹。"
         try:
-            self.contents = read_folder(Path(self.folder.get()))
+            self.contents = read_folder(Path(folder_text))
         except OSError as error:
-            messagebox.showerror("读取文件夹失败", str(error), parent=self.root)
+            QtWidgets.QMessageBox.critical(self, "读取文件夹失败", str(error))
             return "读取失败，请重新选择文件夹。"
         return f"已读取 {len(self.contents.files)} 个文件。"
 
     def _load_folder(self) -> None:
-        self.status.set(self._read_selected_folder())
+        self.status_label.setText(self._read_selected_folder())
         self._refresh_preview()
 
     def _refresh_after_operation(self, message: str) -> None:
         self._read_selected_folder()
-        self.status.set(message if self.contents is not None else "读取文件夹失败，请重新选择。")
+        self.status_label.setText(
+            message if self.contents is not None else "读取文件夹失败，请重新选择。"
+        )
         self._refresh_preview()
 
     def _refresh_preview(self) -> None:
-        self._cancel_preview()
-        self.tree.delete(*self.tree.get_children())
+        self._preview_timer.stop()
         self.entries = []
-        self.apply_button.state(["disabled"])
+        self.apply_button.setEnabled(False)
+
         if self.contents is None:
-            self.summary.set("目录不可用" if self.folder.get() else "尚未选择文件夹")
-            return
-        if not self.contents.files:
-            self.summary.set("文件夹中没有可改名的文件")
-            return
-        try:
-            self.entries = build_preview(self.contents, self._options())
-        except ValueError as error:
-            self.summary.set(str(error))
+            if self.folder_input.text().strip():
+                self.preview_panel.show_empty(
+                    summary="目录不可用",
+                    title="无法读取当前文件夹",
+                    hint="请检查路径是否存在，或重新选择文件夹",
+                    state="problem",
+                )
+            else:
+                self.preview_panel.show_empty(
+                    summary="尚未选择文件夹",
+                    title="将文件夹拖入此处，或点击上方“选择文件夹”",
+                    hint="加载后将实时显示原文件名、新文件名及冲突检查结果",
+                )
             return
 
-        ready_count = 0
-        issue_count = 0
-        for entry in self.entries:
-            if entry.status == READY:
-                ready_count += 1
-                tag = "changed"
-            elif entry.status == UNCHANGED:
-                tag = "same"
-            else:
-                issue_count += 1
-                tag = "problem"
-            self.tree.insert(
-                "", "end",
-                values=(entry.source.path.name, entry.target_name or "（空）", entry.status),
-                tags=(tag,),
+        if not self.contents.files:
+            self.preview_panel.show_empty(
+                summary="共 0 个文件 · 预计修改 0 个",
+                title="该文件夹中没有可改名的普通文件",
+                hint="当前版本仅处理所选目录下的普通文件，子目录会自动跳过",
             )
-        self.summary.set(f"{len(self.entries)} 个文件 · {ready_count} 项待改名 · {issue_count} 项需处理")
+            return
+
+        try:
+            options = self.rule_panel.build_options()
+            self.entries = build_preview(self.contents, options)
+        except ValueError as error:
+            self.preview_panel.show_empty(
+                summary=str(error),
+                title="改名参数需要调整",
+                hint=str(error),
+                state="problem",
+            )
+            return
+
+        ready_count, issue_count = self.preview_panel.show_entries(self.entries)
         if ready_count and not issue_count:
-            self.apply_button.state(["!disabled"])
+            self.apply_button.setEnabled(True)
 
     def _apply(self) -> None:
-        if self.busy or self.apply_button.instate(["disabled"]):
+        if self.busy or not self.apply_button.isEnabled():
             return
-        entries = self.entries
+        entries = list(self.entries)
         count = sum(entry.status == READY for entry in entries)
         self.busy = True
         try:
-            confirmed = messagebox.askyesno(
-                "确认改名", f"即将改名 {count} 个文件。是否继续？", parent=self.root
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "确认改名",
+                f"即将改名 {count} 个文件，是否继续？",
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes,
             )
-            if not confirmed:
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
             self.last_rename = apply_preview(entries)
         except (OSError, RenameTransactionError) as error:
-            messagebox.showerror("改名失败", str(error), parent=self.root)
+            QtWidgets.QMessageBox.critical(self, "改名失败", str(error))
             self._load_folder()
         else:
-            self.undo_button.state(["!disabled"])
+            self.undo_button.setEnabled(True)
             self._refresh_after_operation(f"已改名 {count} 个文件。")
         finally:
             self.busy = False
@@ -346,27 +361,35 @@ class FileRenamerApp:
         try:
             undo_rename(self.last_rename)
         except (OSError, RenameTransactionError) as error:
-            messagebox.showerror("撤销失败", str(error), parent=self.root)
+            QtWidgets.QMessageBox.critical(self, "撤销失败", str(error))
             self._load_folder()
         else:
             count = len(self.last_rename)
             self.last_rename = None
-            self.undo_button.state(["disabled"])
+            self.undo_button.setEnabled(False)
             self._refresh_after_operation(f"已还原 {count} 个文件的名称。")
         finally:
             self.busy = False
 
-    def _close(self) -> None:
-        self._cancel_preview()
-        if self.drop_adapter is not None:
-            self.drop_adapter.close()
-        self.root.destroy()
+
+def create_application(argv: list[str] | None = None) -> QtWidgets.QApplication:
+    _enable_windows_high_dpi()
+    QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(
+        QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QtWidgets.QApplication(argv if argv is not None else sys.argv)
+    app.setStyle("Fusion")
+    font = QtGui.QFont("Microsoft YaHei UI", 10)
+    font.setHintingPreference(QtGui.QFont.HintingPreference.PreferFullHinting)
+    app.setFont(font)
+    return app
 
 
 def main() -> None:
-    root = tk.Tk()
-    FileRenamerApp(root)
-    root.mainloop()
+    app = create_application()
+    window = FileRenamerWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":

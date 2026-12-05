@@ -38,6 +38,7 @@ class RenameOptions:
     width: int = 3
     separator: str = "_"
     keep_original: bool = True
+    case_sensitive: bool = True
 
 
 @dataclass(frozen=True)
@@ -106,7 +107,12 @@ def _target_stem(path: Path, index: int, options: RenameOptions) -> str:
     stem = path.stem
     match options.mode:
         case "查找替换":
-            return stem.replace(options.find, options.replacement) if options.find else stem
+            if not options.find:
+                return stem
+            if options.case_sensitive:
+                return stem.replace(options.find, options.replacement)
+            pattern = re.compile(re.escape(options.find), re.IGNORECASE)
+            return pattern.sub(lambda _match: options.replacement, stem)
         case "添加前缀":
             return options.text + stem
         case "添加后缀":
