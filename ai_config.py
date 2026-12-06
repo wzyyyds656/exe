@@ -1,4 +1,4 @@
-"""Vision endpoint settings and Windows user-level storage for credentials."""
+"""AI endpoint settings and Windows user-level storage for credentials."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ class AiSettings:
     def validate(self) -> None:
         self.validate_connection()
         if not self.model.strip():
-            raise ValueError("请输入支持图片输入的模型名称。")
+            raise ValueError("请输入模型名称。")
         if self.style not in NAMING_STYLES:
             raise ValueError("请选择有效的命名风格。")
         if self.style == STYLE_CUSTOM and not self.custom_prompt.strip():

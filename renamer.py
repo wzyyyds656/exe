@@ -23,6 +23,9 @@ REMOVE_CHARS = "删除字符"
 AI_NAME = "AI 智能命名"
 MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE, REMOVE_CHARS, AI_NAME)
 AI_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
+AI_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".log"})
+AI_DOCUMENT_EXTENSIONS = AI_TEXT_EXTENSIONS | {".docx", ".pdf"}
+_AI_EXTENSIONS = AI_IMAGE_EXTENSIONS | AI_DOCUMENT_EXTENSIONS
 _IMAGE_NAME_EXTENSIONS = AI_IMAGE_EXTENSIONS | {".gif", ".tif", ".tiff", ".heic", ".avif"}
 
 REMOVE_NONE = "none"
@@ -110,6 +113,7 @@ class PreviewEntry:
     status: str
     checked: bool = True
     detail: str = ""
+    skipped: str = ""
 
 
 @dataclass(frozen=True)
@@ -223,8 +227,13 @@ def is_ai_image(source: SourceFile) -> bool:
     return source.path.suffix.lower() in AI_IMAGE_EXTENSIONS
 
 
-def sanitize_ai_stem(text: str) -> str:
+def is_ai_supported(source: SourceFile) -> bool:
+    return source.path.suffix.lower() in _AI_EXTENSIONS
+
+
+def sanitize_ai_stem(text: str, source_suffix: str = "") -> str:
     """Extract a single safe filename stem from model text."""
+    extensions = AI_DOCUMENT_EXTENSIONS if source_suffix.lower() in AI_DOCUMENT_EXTENSIONS else _IMAGE_NAME_EXTENSIONS
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith(("```", "~~~")):
@@ -234,7 +243,7 @@ def sanitize_ai_stem(text: str) -> str:
                       "", line, flags=re.IGNORECASE)
         line = line.strip(" `*\"'“”‘’")
         base, _, suffix = line.rpartition(".")
-        if base and "." + suffix.casefold() in _IMAGE_NAME_EXTENSIONS:
+        if base and "." + suffix.casefold() in extensions:
             line = base.strip(" `*\"'“”‘’")
         line = unicodedata.normalize("NFC", line)
         line = "".join(char for char in line if unicodedata.category(char) not in {"Cc", "Cf", "Cs"})
@@ -297,7 +306,7 @@ def build_preview(
             index += 1
         else:
             if options.mode == AI_NAME:
-                stem = (ai_suggested_stems or {}).get(source) if is_ai_image(source) else None
+                stem = (ai_suggested_stems or {}).get(source) if is_ai_supported(source) else None
                 if stem is None:
                     entries.append(PreviewEntry(source, source.path.name, UNCHANGED))
                     continue

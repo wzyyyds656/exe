@@ -24,7 +24,7 @@ from renamer import (
     SourceFile,
     apply_preview,
     build_preview,
-    is_ai_image,
+    is_ai_supported,
     read_folder,
     redo_rename,
     sort_files,
@@ -364,7 +364,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         extensions = {source.path.suffix.lower() for source in self.contents.files}
         self.preview_panel.set_extensions(extensions, reset=folder_changed)
         current = set(self.contents.files)
-        for records in (self.ai_session.suggestions, self.ai_session.errors, self._manual_names):
+        for records in (self.ai_session.suggestions, self.ai_session.errors, self.ai_session.skipped, self._manual_names):
             for source in records.keys() - current:
                 del records[source]
         return f"已读取 {len(self.contents.files)} 个文件。"
@@ -411,7 +411,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         return tuple(source for source in files if source.path.suffix.lower() == extension)
 
     def _is_ai_candidate(self, source: SourceFile) -> bool:
-        return is_ai_image(source) and source.path.name not in self._excluded_names
+        return is_ai_supported(source) and source.path.name not in self._excluded_names
 
     def _check_file(self, name: str, checked: bool) -> None:
         if checked:
@@ -499,9 +499,13 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
 
         if options.mode == AI_NAME:
             self.rule_panel.ai_generate_button.setEnabled(not running and any(map(self._is_ai_candidate, files)))
-            if self.ai_session.errors:
+            if self.ai_session.errors or self.ai_session.skipped:
                 self.entries = [
-                    replace(entry, detail=self.ai_session.errors.get(entry.source, ""))
+                    replace(
+                        entry,
+                        detail=self.ai_session.errors.get(entry.source, ""),
+                        skipped=self.ai_session.skipped.get(entry.source, ""),
+                    )
                     if entry.checked and entry.source not in self._manual_names else entry for entry in self.entries
                 ]
         ready_count, issue_count = self.preview_panel.show_entries(self.entries)
@@ -543,7 +547,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.ai_session.start(self._ai_settings, sources)
         self.busy = True
         self._set_ai_running_controls(True)
-        self.status_label.setText(f"正在准备识别 {len(sources)} 张图片…")
+        self.status_label.setText(f"正在准备处理 {len(sources)} 个文件…")
         self._refresh_preview()
 
     def _set_ai_running_controls(self, running: bool) -> None:
@@ -559,20 +563,20 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.redo_button.setEnabled(available and bool(self._redo_plan))
 
     def _ai_progress(self, current: int, total: int) -> None:
-        self.status_label.setText(f"正在识别 {current}/{total}…")
+        self.status_label.setText(f"正在处理 {current}/{total}…")
 
     def _stop_ai(self) -> None:
         if self.ai_session.running:
             self.rule_panel.ai_stop_button.setEnabled(False)
             self.ai_session.cancel()
-            self.status_label.setText("正在停止识别…")
+            self.status_label.setText("正在停止处理…")
 
-    def _ai_finished(self, cancelled: bool, suggested: int, errors: int) -> None:
+    def _ai_finished(self, cancelled: bool, suggested: int, errors: int, skipped: int) -> None:
         self.busy = False
         self._set_ai_running_controls(False)
         self._refresh_preview()
-        outcome = "已停止" if cancelled else "识别完成"
-        self.status_label.setText(f"{outcome} · {suggested} 条建议 · {errors} 个失败")
+        outcome = "已停止" if cancelled else "处理完成"
+        self.status_label.setText(f"{outcome} · {suggested} 条建议 · {skipped} 个跳过 · {errors} 个失败")
         if self._close_after_ai:
             QtCore.QTimer.singleShot(0, self.close)
 

@@ -309,11 +309,15 @@ class PreviewPanel(QtWidgets.QFrame):
         new_item = QtWidgets.QTableWidgetItem(entry.target_name)
         new_item.setFlags(self._name_flags(entry.checked))
         new_item.setToolTip(f"{entry.target_name}\n双击或按 F2 编辑完整文件名（含扩展名）。" if entry.checked else entry.target_name)
-        status_item = QtWidgets.QTableWidgetItem("识别失败" if entry.detail else entry.status)
+        status = entry.status
+        if entry.detail:
+            status = "生成失败"
+        elif entry.skipped:
+            status = "已跳过"
+        status_item = QtWidgets.QTableWidgetItem(status)
         status_item.setFlags(self._name_flags())
         status_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        if entry.detail:
-            status_item.setToolTip(entry.detail)
+        status_item.setToolTip(entry.detail or entry.skipped)
 
         if entry.status == UNCHANGED:
             foreground = self._theme.status_same_fg

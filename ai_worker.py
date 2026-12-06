@@ -1,4 +1,4 @@
-"""Cancellable sequential vision requests running in a Qt worker thread."""
+"""Cancellable sequential naming requests running in a Qt worker thread."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from threading import Event
 from PySide6 import QtCore
 
 from ai_config import AiSettings
+from ai_documents import DocumentError, NoDocumentText, extract_document_text
 from ai_network import AiHttpClient
-from ai_vision import VisionError, build_request_body, parse_response, prepare_image
-from renamer import SourceFile
+from ai_protocol import AiNamingError, naming_prompt, parse_response, text_request_body
+from ai_vision import build_request_body, prepare_image
+from renamer import SourceFile, is_ai_image
 
 
 _REQUEST_TIMEOUT_MS = 90_000
@@ -21,6 +23,7 @@ class AiResult:
     source: SourceFile
     stem: str = ""
     error: str = ""
+    skipped: str = ""
 
 
 class AiNamingWorker(QtCore.QObject):
@@ -63,17 +66,25 @@ class AiNamingWorker(QtCore.QObject):
             return
         source = self._sources[self._cursor]
         self.progress.emit(self._cursor + 1, len(self._sources))
+        image = is_ai_image(source)
         try:
-            jpeg = prepare_image(source)
-            body = build_request_body(self._settings, source, jpeg)
-        except VisionError as error:
+            if image:
+                body = build_request_body(self._settings, source, prepare_image(source))
+            else:
+                excerpt = extract_document_text(source)
+                prompt = naming_prompt(self._settings, source, image=False)
+                body = text_request_body(self._settings, prompt, excerpt)
+        except NoDocumentText as skip:
+            self._advance(AiResult(source, skipped=str(skip)))
+            return
+        except (AiNamingError, DocumentError) as error:
             self._advance(AiResult(source, error=str(error)))
             return
         if self._cancelled.is_set():
             self._finish()
             return
 
-        self._http.request(self._url, self._settings.api_key, body)
+        self._http.request(self._url, self._settings.api_key, body, image_input=image)
 
     def _request_finished(self, data: bytes, error: str) -> None:
         if self._cancelled.is_set():
@@ -84,8 +95,8 @@ class AiNamingWorker(QtCore.QObject):
             result = AiResult(source, error=error)
         else:
             try:
-                result = AiResult(source, stem=parse_response(self._settings.provider, data))
-            except VisionError as failure:
+                result = AiResult(source, stem=parse_response(self._settings.provider, data, source.path.suffix))
+            except AiNamingError as failure:
                 result = AiResult(source, error=str(failure))
         self._advance(result)
 

@@ -10,7 +10,8 @@ from pathlib import Path
 from PySide6 import QtGui
 
 from ai_config import OLLAMA_NATIVE, OPENAI_COMPATIBLE, STYLE_CUSTOM, STYLE_DATE, AiConfigStore, AiSettings
-from ai_vision import VisionError, build_request_body, parse_response, prepare_image
+from ai_protocol import AiNamingError, parse_response
+from ai_vision import build_request_body, prepare_image
 from renamer import AI_NAME, CONFLICT, EXTENSION_REPLACE, READY, UNCHANGED, RenameOptions, build_preview, read_folder
 
 
@@ -97,7 +98,7 @@ class AiTests(unittest.TestCase):
         self.assertNotIn(b"private metadata", jpeg)
         self.assertEqual(path.read_bytes(), original)
         path.write_bytes(b"modified")
-        with self.assertRaises(VisionError):
+        with self.assertRaises(AiNamingError):
             prepare_image(source)
 
     def test_simulated_responses_clean_markdown_paths_extensions_and_reserved_names(self):
@@ -114,21 +115,21 @@ class AiTests(unittest.TestCase):
                 self.assertEqual(parse_response(OLLAMA_NATIVE, json.dumps(ollama).encode()), expected)
         malformed = [b"{}", b"broken json", b'{"message":{"content":"<>?"}}']
         for body in malformed:
-            with self.subTest(body=body), self.assertRaises(VisionError):
+            with self.subTest(body=body), self.assertRaises(AiNamingError):
                 parse_response(OLLAMA_NATIVE, body)
 
-    def test_ai_preview_checks_final_names_and_excludes_missing_or_nonimage_rows(self):
-        for name in ("1.jpg", "2.PNG", "3.webp", "new.jpg", "notes.txt"):
+    def test_ai_preview_checks_final_names_and_excludes_missing_or_unsupported_rows(self):
+        for name in ("1.jpg", "2.PNG", "3.webp", "new.jpg", "notes.bin"):
             (self.folder / name).touch()
         snapshot = read_folder(self.folder)
         sources = {source.path.name: source for source in snapshot.files}
         options = RenameOptions(AI_NAME)
-        suggestions = {sources["1.jpg"]: "new", sources["2.PNG"]: "NEW", sources["notes.txt"]: "renamed"}
+        suggestions = {sources["1.jpg"]: "new", sources["2.PNG"]: "NEW", sources["notes.bin"]: "renamed"}
         entries = build_preview(snapshot, options, ai_suggested_stems=suggestions)
         self.assertEqual(
             [(e.target_name, e.status) for e in entries],
             [("new.jpg", CONFLICT), ("NEW.PNG", READY), ("3.webp", UNCHANGED),
-             ("new.jpg", UNCHANGED), ("notes.txt", UNCHANGED)],
+             ("new.jpg", UNCHANGED), ("notes.bin", UNCHANGED)],
         )
         replace_extension = replace(options, extension_mode=EXTENSION_REPLACE, extension=".bmp")
         collision = build_preview(snapshot, replace_extension, ai_suggested_stems=suggestions)

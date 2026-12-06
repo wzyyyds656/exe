@@ -1,4 +1,4 @@
-"""Settings dialog for AI image naming."""
+"""Settings dialog for AI file naming."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ai_config import DEFAULT_URLS, NAMING_STYLES, OLLAMA_NATIVE, OPENAI_COMPATIBLE, SERVICE_TEMPLATES, STYLE_CUSTOM
 from ai_config import AiConfigStore, AiSettings
-from ai_models import AiSettingsWorker
+from ai_models import AiSettingsWorker, SettingsCheck
 from ui_controls import ModernComboBox
 
 
@@ -29,7 +29,7 @@ class AiSettingsDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
-        note = QtWidgets.QLabel("点击生成时，应用会将缩放后的图片发送到这里配置的服务。")
+        note = QtWidgets.QLabel("生成建议时，应用会向此服务发送缩放后的图片或文档开头的文字摘录。")
         note.setObjectName("MutedText")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -58,9 +58,10 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self.model.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         self.model.setEditText(settings.model)
         self.model.lineEdit().setPlaceholderText("选择或手动输入模型名称")
-        self.fetch = self._button("获取模型", lambda: self._start_request(test=False))
-        vision_hint = QtWidgets.QLabel("请选择支持图片识别（Vision / VL）的模型。")
-        vision_hint.setObjectName("MutedText")
+        self.fetch = self._button("获取模型", lambda: self._start_request("catalog"))
+        model_hint = QtWidgets.QLabel("图片需要视觉模型（Vision / VL）。文档可使用文本或视觉模型。")
+        model_hint.setObjectName("MutedText")
+        model_hint.setWordWrap(True)
         self.style = ModernComboBox()
         for value, label in NAMING_STYLES.items():
             self.style.addItem(label, value)
@@ -74,7 +75,7 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self._add_field(form, "Base URL", self.base_url)
         self._add_field(form, "API Key", self.api_key, self.key_toggle)
         self._add_field(form, "模型名称", self.model, self.fetch)
-        form.addRow("", vision_hint)
+        form.addRow("", model_hint)
         self._add_field(form, "命名风格", self.style)
         self.custom_label = self._add_field(form, "自定义要求", self.custom_prompt)
         layout.addLayout(form)
@@ -86,9 +87,12 @@ class AiSettingsDialog(QtWidgets.QDialog):
         layout.addWidget(self.feedback)
 
         actions = QtWidgets.QDialogButtonBox()
-        self.test = self._button("测试连接", lambda: self._start_request(test=True))
-        self.test.setToolTip("已填写模型时发送程序生成的样例图片，未填写时检查模型列表接口。")
+        self.test = self._button("测试连接", lambda: self._start_request("text"))
+        self.test.setToolTip("已填写模型时发送样例文本，未填写时检查模型列表接口。")
+        self.test_image = self._button("测试图片", lambda: self._start_request("image"))
+        self.test_image.setToolTip("将程序生成的样例图片发送给模型，检查是否支持图片输入。")
         actions.addButton(self.test, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        actions.addButton(self.test_image, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         self.save = actions.addButton("保存", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
         self.save.setObjectName("PrimaryButton")
         self.save.setDefault(True)
@@ -184,6 +188,7 @@ class AiSettingsDialog(QtWidgets.QDialog):
             style=self.style.currentData(),
             custom_prompt=self.custom_prompt.toPlainText().strip(),
         )
+
     def _set_models(self, models: list[str], text: str) -> None:
         with QtCore.QSignalBlocker(self.model):
             self.model.clear()
@@ -202,21 +207,27 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self._show_feedback("")
 
     def _enable_connection_fields(self, enabled: bool) -> None:
-        for widget in (self.service, self.provider, self.base_url, self.api_key, self.model, self.fetch, self.test, self.save):
+        for widget in (
+            self.service, self.provider, self.base_url, self.api_key, self.model,
+            self.fetch, self.test, self.test_image, self.save,
+        ):
             widget.setEnabled(enabled)
 
-    def _start_request(self, test: bool) -> None:
+    def _start_request(self, check: SettingsCheck) -> None:
         if self._thread is not None:
             return
         settings = self._current_settings()
         try:
             settings.validate_connection()
+            if check == "image" and not settings.model:
+                raise ValueError("请先填写需要测试的视觉模型名称。")
         except ValueError as error:
             self._show_feedback(str(error), error=True)
             return
         self._enable_connection_fields(False)
-        self._show_feedback("正在测试连接…" if test else "正在获取模型…")
-        worker = AiSettingsWorker(settings, test)
+        messages = {"catalog": "正在获取模型…", "text": "正在测试连接…", "image": "正在测试图片识别…"}
+        self._show_feedback(messages[check])
+        worker = AiSettingsWorker(settings, check)
         thread = QtCore.QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.start)

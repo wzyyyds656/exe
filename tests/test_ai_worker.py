@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6 import QtCore, QtGui
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ai_config import OLLAMA_NATIVE, AiSettings
 from ai_session import AiSession
@@ -71,7 +71,7 @@ def spin_until(predicate, timeout=4):
 class AiWorkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -110,7 +110,7 @@ class AiWorkerTests(unittest.TestCase):
         self.assertEqual(self.progress, [(1, 3), (2, 3)])
         self.session.cancel()
         self.assertTrue(spin_until(lambda: bool(self.done), timeout=2))
-        self.assertEqual(self.done, [(True, 1, 0)])
+        self.assertEqual(self.done, [(True, 1, 0, 0)])
         self.assertEqual(self.session.suggestions, {self.sources[0]: "图片1"})
         self.assertFalse(release_second.is_set())
         self.assertEqual([path for path, _ in endpoint.requests], ["/v1/chat/completions"] * 2)
@@ -126,7 +126,7 @@ class AiWorkerTests(unittest.TestCase):
         settings = AiSettings(provider=OLLAMA_NATIVE, base_url=endpoint.base_url, model="mock-vision")
         self.session.start(settings, self.sources[:2])
         self.assertTrue(spin_until(lambda: bool(self.done)))
-        self.assertEqual(self.done, [(False, 1, 1)])
+        self.assertEqual(self.done, [(False, 1, 1, 0)])
         self.assertEqual(self.session.suggestions, {self.sources[1]: "港口夜景"})
         self.assertIn("请求受限", self.session.errors[self.sources[0]])
         self.assertNotIn("details", self.session.errors[self.sources[0]])
@@ -139,6 +139,6 @@ class AiWorkerTests(unittest.TestCase):
         self.addCleanup(endpoint.close)
         self.session.start(AiSettings(base_url=endpoint.base_url, model="mock"), self.sources[:1])
         self.assertTrue(spin_until(lambda: bool(self.done)))
-        self.assertEqual(self.done, [(False, 0, 1)])
+        self.assertEqual(self.done, [(False, 0, 1, 0)])
         self.assertIn("重定向", self.session.errors[self.sources[0]])
         self.assertEqual(len(endpoint.requests), 1)

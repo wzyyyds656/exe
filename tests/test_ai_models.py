@@ -2,11 +2,11 @@ import base64
 import json
 import unittest
 
-from PySide6 import QtCore, QtGui
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ai_config import OLLAMA_NATIVE, OPENAI_COMPATIBLE, AiSettings
 from ai_models import AiSettingsWorker, parse_model_list
-from ai_vision import VisionError
+from ai_protocol import AiNamingError
 from test_ai_worker import FixtureEndpoint, spin_until
 
 
@@ -25,7 +25,7 @@ class ModelListTests(unittest.TestCase):
 
     def test_malformed_catalog_is_rejected(self):
         for data in (b"{}", b"invalid json", b'{"data": "text"}', b'{"data": [{"name": "wrong schema"}]}'):
-            with self.subTest(data=data), self.assertRaises(VisionError):
+            with self.subTest(data=data), self.assertRaises(AiNamingError):
                 parse_model_list(OPENAI_COMPATIBLE, data)
 
     def test_model_paths_are_derived_from_bases_or_chat_endpoints(self):
@@ -45,14 +45,14 @@ class ModelListTests(unittest.TestCase):
 class SettingsWorkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
-    def run_request(self, provider, response, *, model="", test=False):
+    def run_request(self, provider, response, *, model="", check="catalog"):
         endpoint = FixtureEndpoint(lambda _: (response[0], response[1], {}))
         self.addCleanup(endpoint.close)
         settings = AiSettings(provider=provider, base_url=endpoint.base_url, api_key="fixture-key", model=model)
         thread = QtCore.QThread()
-        worker = AiSettingsWorker(settings, test)
+        worker = AiSettingsWorker(settings, check)
         results = []
         worker.moveToThread(thread)
         thread.started.connect(worker.start)
@@ -77,7 +77,7 @@ class SettingsWorkerTests(unittest.TestCase):
 
     def test_connection_reports_bad_key_and_does_not_expose_server_details(self):
         request, (models, message, error) = self.run_request(
-            OPENAI_COMPATIBLE, (401, {"error": "echoes fixture-key"}), test=True,
+            OPENAI_COMPATIBLE, (401, {"error": "echoes fixture-key"}), check="text",
         )
         self.assertEqual(request, ("/v1/models", None))
         self.assertIsNone(models)
@@ -88,7 +88,7 @@ class SettingsWorkerTests(unittest.TestCase):
     def test_connection_with_model_sends_generated_sample_to_chat(self):
         request, (models, message, error) = self.run_request(
             OPENAI_COMPATIBLE, (200, {"choices": [{"message": {"content": "蓝色"}}]}),
-            model="typed-vision", test=True,
+            model="typed-vision", check="image",
         )
         path, body = request
         self.assertEqual(path, "/v1/chat/completions")
@@ -98,3 +98,16 @@ class SettingsWorkerTests(unittest.TestCase):
         self.assertIsNone(models)
         self.assertFalse(error)
         self.assertIn("样例图片识别测试", message)
+
+    def test_connection_with_text_model_sends_text_sample(self):
+        request, (models, message, error) = self.run_request(
+            OPENAI_COMPATIBLE, (200, {"choices": [{"message": {"content": "日落"}}]}),
+            model="text-model", check="text",
+        )
+        path, body = request
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(body["model"], "text-model")
+        self.assertTrue(all(isinstance(message["content"], str) for message in body["messages"]))
+        self.assertIsNone(models)
+        self.assertFalse(error)
+        self.assertIn("样例文本测试", message)

@@ -353,7 +353,7 @@ class RulePanel(QtWidgets.QFrame):
             self.rule_hint.setText("位置从 1 起算，包含起始位和结束位。")
         elif mode == AI_NAME:
             self.stack.setCurrentIndex(5)
-            self.rule_hint.setText("仅识别当前预览中已勾选的图片。")
+            self.rule_hint.setText("处理已勾选的图片、PDF、DOCX 和文本文件。")
         if emit:
             self.changed.emit()
 

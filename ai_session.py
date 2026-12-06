@@ -14,13 +14,14 @@ from renamer import SourceFile
 class AiSession(QtCore.QObject):
     progress = QtCore.Signal(int, int)
     updated = QtCore.Signal()
-    finished = QtCore.Signal(bool, int, int)
+    finished = QtCore.Signal(bool, int, int, int)
     _cancel_worker = QtCore.Signal()
 
     def __init__(self, parent: QtCore.QObject) -> None:
         super().__init__(parent)
         self.suggestions: dict[SourceFile, str] = {}
         self.errors: dict[SourceFile, str] = {}
+        self.skipped: dict[SourceFile, str] = {}
         self._thread: QtCore.QThread | None = None
         self._worker: AiNamingWorker | None = None
         self._cancelled = Event()
@@ -32,6 +33,7 @@ class AiSession(QtCore.QObject):
     def clear(self) -> None:
         self.suggestions.clear()
         self.errors.clear()
+        self.skipped.clear()
 
     def start(self, settings: AiSettings, sources: tuple[SourceFile, ...]) -> None:
         if self.running or not sources:
@@ -68,6 +70,8 @@ class AiSession(QtCore.QObject):
             return
         if result.error:
             self.errors[result.source] = result.error
+        elif result.skipped:
+            self.skipped[result.source] = result.skipped
         else:
             self.suggestions[result.source] = result.stem
         self.updated.emit()
@@ -78,4 +82,4 @@ class AiSession(QtCore.QObject):
         self._thread = None
         self._worker = None
         thread.deleteLater()
-        self.finished.emit(self._cancelled.is_set(), len(self.suggestions), len(self.errors))
+        self.finished.emit(self._cancelled.is_set(), len(self.suggestions), len(self.errors), len(self.skipped))
