@@ -27,7 +27,6 @@ try {
         'PySide6.QtPdfWidgets',
         'PySide6.QtCharts',
         'PySide6.QtSql',
-        'PySide6.QtNetwork',
         'PySide6.QtOpenGL',
         'PySide6.QtOpenGLWidgets',
         'PySide6.QtBluetooth',

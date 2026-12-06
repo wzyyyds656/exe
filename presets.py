@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict
 from pathlib import Path
 
 from PySide6 import QtCore
 
+from app_config import user_config_directory, write_json
 from renamer import FIND_REPLACE, MAX_NAME_POSITION, RenameOptions, validate_options
 
 
@@ -33,11 +33,7 @@ def _read_options(record: object) -> RenameOptions:
 
 class PresetStore:
     def __init__(self, path: Path | None = None) -> None:
-        if path is None:
-            local = os.environ.get("LOCALAPPDATA")
-            directory = Path(local) if local else Path.home() / "AppData" / "Local"
-            path = directory / "FileRenamer" / "presets.json"
-        self.path = path
+        self.path = path if path is not None else user_config_directory() / "presets.json"
 
     def load(self) -> dict[str, RenameOptions]:
         try:
@@ -97,12 +93,4 @@ class PresetStore:
             "version": _FORMAT_VERSION,
             "presets": {name: asdict(options) for name, options in presets.items()},
         }
-        data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        file = QtCore.QSaveFile(str(self.path))
-        if not file.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
-            raise OSError(file.errorString())
-        if file.write(data) != len(data):
-            file.cancelWriting()
-            raise OSError(file.errorString())
-        if not file.commit():
-            raise OSError(file.errorString())
+        write_json(self.path, payload)

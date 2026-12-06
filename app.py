@@ -10,8 +10,11 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ai_config import AiConfigStore, AiSettings
+from ai_session import AiSession
 from presets import PresetStore
 from renamer import (
+    AI_NAME,
     READY,
     FolderContents,
     PreviewEntry,
@@ -20,10 +23,13 @@ from renamer import (
     SourceFile,
     apply_preview,
     build_preview,
+    is_ai_image,
     read_folder,
     sort_files,
     undo_rename,
+    validate_options,
 )
+from ui_ai import AiSettingsDialog
 from ui_preview import PreviewPanel
 from ui_theme import APP_VERSION, build_stylesheet, get_theme
 from ui_widgets import RulePanel
@@ -54,7 +60,9 @@ def _first_dropped_folder(mime_data: QtCore.QMimeData) -> Path | None:
 
 
 class FileRenamerWindow(QtWidgets.QMainWindow):
-    def __init__(self, *, preset_store: PresetStore | None = None) -> None:
+    def __init__(
+        self, *, preset_store: PresetStore | None = None, ai_config_store: AiConfigStore | None = None
+    ) -> None:
         super().__init__()
         self.setWindowTitle("文件批量重命名")
         self.resize(1040, 720)
@@ -70,6 +78,18 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.entries: list[PreviewEntry] = []
         self.last_rename: list[RenamePair] | None = None
         self.busy = False
+        self.ai_session = AiSession(self)
+        self.ai_session.progress.connect(self._ai_progress)
+        self.ai_session.updated.connect(self._refresh_preview)
+        self.ai_session.finished.connect(self._ai_finished)
+        self._ai_config_store = ai_config_store if ai_config_store is not None else AiConfigStore()
+        self._ai_load_error = ""
+        self._close_after_ai = False
+        try:
+            self._ai_settings = self._ai_config_store.load()
+        except (OSError, ValueError) as error:
+            self._ai_settings = AiSettings()
+            self._ai_load_error = str(error)
 
         self._preview_timer = QtCore.QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -100,6 +120,9 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
 
         self.rule_panel = RulePanel(self._theme, preset_store=preset_store)
         self.rule_panel.changed.connect(self._schedule_preview)
+        self.rule_panel.ai_settings_button.clicked.connect(self._edit_ai_settings)
+        self.rule_panel.ai_generate_button.clicked.connect(self._start_ai)
+        self.rule_panel.ai_stop_button.clicked.connect(self._stop_ai)
         body_layout.addWidget(self.rule_panel)
 
         self.preview_panel = PreviewPanel(self._theme)
@@ -247,6 +270,14 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             return
         event.ignore()
 
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self.ai_session.running:
+            self._close_after_ai = True
+            self._stop_ai()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _schedule_preview(self) -> None:
         self.apply_button.setEnabled(False)
         self._preview_timer.start()
@@ -280,6 +311,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         if folder_changed:
             self._excluded_names.clear()
             self._manual_order.clear()
+            self.ai_session.clear()
             self.preview_panel.table.clearSelection()
         self._folder_path = path
 
@@ -297,9 +329,16 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self._manual_order = [name for name in self._manual_order if name in names]
         extensions = {source.path.suffix.lower() for source in self.contents.files}
         self.preview_panel.set_extensions(extensions, reset=folder_changed)
+        if self.ai_session.suggestions or self.ai_session.errors:
+            current = set(self.contents.files)
+            for records in (self.ai_session.suggestions, self.ai_session.errors):
+                for source in records.keys() - current:
+                    del records[source]
         return f"已读取 {len(self.contents.files)} 个文件。"
 
     def _load_folder(self) -> None:
+        if self.ai_session.running:
+            return
         self.status_label.setText(self._read_selected_folder())
         self._refresh_preview()
 
@@ -327,6 +366,16 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         ordered = [by_name.pop(name) for name in self._manual_order if name in by_name]
         ordered.extend(by_name.values())
         return tuple(ordered)
+
+    def _visible_files(self) -> tuple[SourceFile, ...]:
+        files = self._ordered_files()
+        extension = self.preview_panel.extension_filter.currentData()
+        if extension is None:
+            return files
+        return tuple(source for source in files if source.path.suffix.lower() == extension)
+
+    def _is_ai_candidate(self, source: SourceFile) -> bool:
+        return is_ai_image(source) and source.path.name not in self._excluded_names
 
     def _check_file(self, name: str, checked: bool) -> None:
         if checked:
@@ -361,6 +410,8 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self._preview_timer.stop()
         self.entries = []
         self.apply_button.setEnabled(False)
+        running = self.ai_session.running
+        self.rule_panel.ai_generate_button.setEnabled(False)
 
         if self.contents is None:
             if self.folder_input.text().strip():
@@ -386,15 +437,14 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             )
             return
 
-        files = self._ordered_files()
-        extension = self.preview_panel.extension_filter.currentData()
-        if extension is not None:
-            files = tuple(source for source in files if source.path.suffix.lower() == extension)
+        files = self._visible_files()
 
         try:
             options = self.rule_panel.build_options()
             visible_contents = replace(self.contents, files=files)
-            self.entries = build_preview(visible_contents, options, self._excluded_names)
+            self.entries = build_preview(
+                visible_contents, options, self._excluded_names, ai_suggested_stems=self.ai_session.suggestions
+            )
         except ValueError as error:
             self.preview_panel.show_empty(
                 summary=str(error),
@@ -404,9 +454,79 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             )
             return
 
+        if options.mode == AI_NAME:
+            self.rule_panel.ai_generate_button.setEnabled(not running and any(map(self._is_ai_candidate, files)))
+            if self.ai_session.errors:
+                self.entries = [
+                    replace(entry, detail=self.ai_session.errors.get(entry.source, ""))
+                    if entry.checked else entry for entry in self.entries
+                ]
         ready_count, issue_count = self.preview_panel.show_entries(self.entries)
-        if ready_count and not issue_count:
+        if ready_count and not issue_count and not running:
             self.apply_button.setEnabled(True)
+
+    def _edit_ai_settings(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            dialog = AiSettingsDialog(self, self._ai_config_store, self._ai_settings, self._ai_load_error)
+            if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+                if dialog.settings != self._ai_settings:
+                    self.ai_session.clear()
+                self._ai_settings = dialog.settings
+                self._ai_load_error = ""
+                self.status_label.setText("AI 设置已保存。")
+                self._refresh_preview()
+            dialog.deleteLater()
+        finally:
+            self.busy = False
+
+    def _start_ai(self) -> None:
+        if self.busy or self.rule_panel.current_mode() != AI_NAME:
+            return
+        options = self.rule_panel.build_options()
+        try:
+            validate_options(options)
+        except ValueError as error:
+            self.status_label.setText(str(error))
+            return
+        sources = tuple(source for source in self._visible_files() if self._is_ai_candidate(source))
+        if not sources:
+            return
+        if not self._ai_settings.model:
+            self._edit_ai_settings()
+            return
+        self.ai_session.start(self._ai_settings, sources)
+        self.busy = True
+        self._set_ai_running_controls(True)
+        self.status_label.setText(f"正在准备识别 {len(sources)} 张图片…")
+        self._refresh_preview()
+
+    def _set_ai_running_controls(self, running: bool) -> None:
+        self.rule_panel.set_ai_running(running)
+        self.preview_panel.set_interaction_enabled(not running)
+        self.choose_button.setEnabled(not running)
+        self.reload_button.setEnabled(not running)
+        self.undo_button.setEnabled(not running and bool(self.last_rename))
+
+    def _ai_progress(self, current: int, total: int) -> None:
+        self.status_label.setText(f"正在识别 {current}/{total}…")
+
+    def _stop_ai(self) -> None:
+        if self.ai_session.running:
+            self.rule_panel.ai_stop_button.setEnabled(False)
+            self.ai_session.cancel()
+            self.status_label.setText("正在停止识别…")
+
+    def _ai_finished(self, cancelled: bool, suggested: int, errors: int) -> None:
+        self.busy = False
+        self._set_ai_running_controls(False)
+        self._refresh_preview()
+        outcome = "已停止" if cancelled else "识别完成"
+        self.status_label.setText(f"{outcome} · {suggested} 条建议 · {errors} 个失败")
+        if self._close_after_ai:
+            QtCore.QTimer.singleShot(0, self.close)
 
     def _apply(self) -> None:
         if self.busy or not self.apply_button.isEnabled():

@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import re
 import stat
+import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,10 @@ SUFFIX = "添加后缀"
 NUMBER = "按序号编号"
 FILE_DATE = "插入文件日期"
 REMOVE_CHARS = "删除字符"
-MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE, REMOVE_CHARS)
+AI_NAME = "AI 智能命名"
+MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE, REMOVE_CHARS, AI_NAME)
+AI_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
+_IMAGE_NAME_EXTENSIONS = AI_IMAGE_EXTENSIONS | {".gif", ".tif", ".tiff", ".heic", ".avif"}
 
 REMOVE_NONE = "none"
 REMOVE_FROM_START = "start"
@@ -105,6 +109,7 @@ class PreviewEntry:
     target_name: str
     status: str
     checked: bool = True
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -214,6 +219,35 @@ def _valid_name(name: str) -> bool:
     )
 
 
+def is_ai_image(source: SourceFile) -> bool:
+    return source.path.suffix.lower() in AI_IMAGE_EXTENSIONS
+
+
+def sanitize_ai_stem(text: str) -> str:
+    """Extract a single safe filename stem from model text."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("```", "~~~")):
+            continue
+        line = re.sub(r"^(?:[-*•]\s+|\d+[.)、]\s+|>\s*)", "", line).strip()
+        line = re.sub(r"^\**\s*(?:建议(?:文件)?名[称]?|新文件名|文件名|filename)\s*[:：]\s*\**\s*",
+                      "", line, flags=re.IGNORECASE)
+        line = line.strip(" `*\"'“”‘’")
+        base, _, suffix = line.rpartition(".")
+        if base and "." + suffix.casefold() in _IMAGE_NAME_EXTENSIONS:
+            line = base.strip(" `*\"'“”‘’")
+        line = unicodedata.normalize("NFC", line)
+        line = "".join(char for char in line if unicodedata.category(char) not in {"Cc", "Cf", "Cs"})
+        stem = _INVALID_CHARS.sub("_", line).strip(" ._")
+        if not stem:
+            continue
+        stem = stem.encode("utf-16-le")[:360].decode("utf-16-le", errors="ignore").rstrip(" .")
+        if stem.partition(".")[0].rstrip(" ").upper() in _DEVICE_NAMES:
+            stem = "_" + stem
+        return stem
+    return ""
+
+
 def _replacement_extension(value: str) -> str:
     return "." + value.strip().removeprefix(".")
 
@@ -235,7 +269,11 @@ def validate_options(options: RenameOptions) -> None:
 
 
 def build_preview(
-    contents: FolderContents, options: RenameOptions, excluded: Collection[str] = ()
+    contents: FolderContents,
+    options: RenameOptions,
+    excluded: Collection[str] = (),
+    *,
+    ai_suggested_stems: Mapping[SourceFile, str] | None = None,
 ) -> list[PreviewEntry]:
     """Check conflicts against the folder snapshot, including directories."""
     validate_options(options)
@@ -251,11 +289,17 @@ def build_preview(
             entries.append(PreviewEntry(source, source.path.name, UNCHANGED, checked=False))
             continue
 
-        try:
-            stem = _target_stem(source, index, options)
-        except (OverflowError, OSError):
-            entries.append(PreviewEntry(source, "", INVALID))
-            continue
+        if options.mode == AI_NAME:
+            stem = (ai_suggested_stems or {}).get(source) if is_ai_image(source) else None
+            if stem is None:
+                entries.append(PreviewEntry(source, source.path.name, UNCHANGED))
+                continue
+        else:
+            try:
+                stem = _target_stem(source, index, options)
+            except (OverflowError, OSError):
+                entries.append(PreviewEntry(source, "", INVALID))
+                continue
         index += 1
         suffix = source.path.suffix
         if options.extension_mode == EXTENSION_LOWER:
@@ -293,6 +337,10 @@ def _ensure_current(path: Path, stamp: FileStamp, *, allow_created_change: bool 
     if not stat.S_ISREG(info.st_mode) or current != stamp:
         raise RenameTransactionError(f"文件自上次读取后已变化：{path}")
     return current
+
+
+def verify_source(source: SourceFile) -> None:
+    _ensure_current(source.path, source.stamp)
 
 
 def _validate_pairs(pairs: list[RenamePair]) -> None:

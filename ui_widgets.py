@@ -6,6 +6,7 @@ from PySide6 import QtCore, QtWidgets
 
 from presets import PresetStore
 from renamer import (
+    AI_NAME,
     EXTENSION_MODES,
     EXTENSION_REPLACE,
     FILE_DATE,
@@ -59,9 +60,9 @@ class RulePanel(QtWidgets.QFrame):
         title.setFixedWidth(72)
         top_row.addWidget(title)
 
-        segment_bar = QtWidgets.QFrame()
-        segment_bar.setObjectName("SegmentBar")
-        segment_layout = QtWidgets.QHBoxLayout(segment_bar)
+        self.segment_bar = QtWidgets.QFrame()
+        self.segment_bar.setObjectName("SegmentBar")
+        segment_layout = QtWidgets.QHBoxLayout(self.segment_bar)
         segment_layout.setContentsMargins(3, 3, 3, 3)
         segment_layout.setSpacing(4)
 
@@ -77,7 +78,7 @@ class RulePanel(QtWidgets.QFrame):
             self._mode_buttons[mode] = button
             segment_layout.addWidget(button)
 
-        top_row.addWidget(segment_bar)
+        top_row.addWidget(self.segment_bar)
         top_row.addStretch(1)
         layout.addLayout(top_row)
 
@@ -87,6 +88,7 @@ class RulePanel(QtWidgets.QFrame):
         self.stack.addWidget(self._build_number_page())
         self.stack.addWidget(self._build_date_page())
         self.stack.addWidget(self._build_remove_page())
+        self.stack.addWidget(self._build_ai_page())
 
         controls_row = QtWidgets.QHBoxLayout()
         controls_row.setSpacing(14)
@@ -291,6 +293,33 @@ class RulePanel(QtWidgets.QFrame):
         self.remove_end.setEnabled(enabled)
         self._emit_changed()
 
+    def _build_ai_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        self.ai_settings_button = QtWidgets.QPushButton("AI 设置")
+        self.ai_generate_button = QtWidgets.QPushButton("AI 生成建议名称")
+        self.ai_stop_button = QtWidgets.QPushButton("停止")
+        for button in (self.ai_settings_button, self.ai_generate_button, self.ai_stop_button):
+            button.setObjectName("SecondaryButton")
+            button.setProperty("compact", True)
+            button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            row.addWidget(button)
+        self.ai_generate_button.setEnabled(False)
+        self.ai_stop_button.setEnabled(False)
+        row.addStretch(1)
+        return page
+
+    def set_ai_running(self, running: bool) -> None:
+        for control in (
+            self.segment_bar, self.extension_mode, self.extension_input, self.preset_bar, self.ai_settings_button,
+        ):
+            control.setEnabled(not running)
+        self.ai_generate_button.setEnabled(False)
+        self.ai_stop_button.setEnabled(running)
+
     def set_theme(self, theme: ThemePalette) -> None:
         self._theme = theme
         self.case_sensitive_box.set_theme(theme)
@@ -322,6 +351,9 @@ class RulePanel(QtWidgets.QFrame):
         elif mode == REMOVE_CHARS:
             self.stack.setCurrentIndex(4)
             self.rule_hint.setText("位置从 1 起算，包含起始位和结束位。")
+        elif mode == AI_NAME:
+            self.stack.setCurrentIndex(5)
+            self.rule_hint.setText("仅识别当前预览中已勾选的图片。")
         if emit:
             self.changed.emit()
 
@@ -338,6 +370,8 @@ class RulePanel(QtWidgets.QFrame):
             "extension_mode": extension_mode,
             "extension": self.extension_input.text() if extension_mode == EXTENSION_REPLACE else "",
         }
+        if self._mode == AI_NAME:
+            return RenameOptions(self._mode, **common)
         if self._mode == FIND_REPLACE:
             return RenameOptions(
                 self._mode, find=self.find_input.text(), replacement=self.replace_input.text(),

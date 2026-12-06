@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-APP_VERSION = "v1.3"
+APP_VERSION = "v2.0"
 
 
 @dataclass(frozen=True)
@@ -206,7 +206,7 @@ def get_theme(dark: bool) -> ThemePalette:
 
 def build_stylesheet(theme: ThemePalette) -> str:
     return f"""
-QMainWindow, QWidget#CentralRoot {{
+QMainWindow, QWidget#CentralRoot, QDialog#AiSettingsDialog {{
     background-color: {theme.window_bg};
     color: {theme.text_primary};
     font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -283,6 +283,11 @@ QLabel#MutedText {{
     background: transparent;
 }}
 
+QLabel#AiSettingsError {{
+    color: {theme.status_problem_fg};
+    background: transparent;
+}}
+
 QLabel#SummaryBadge {{
     color: {theme.text_secondary};
     font-size: 9pt;
@@ -298,7 +303,7 @@ QLabel#SummaryBadge[state="ready"] {{
     color: {theme.status_ready_fg};
 }}
 
-QLineEdit {{
+QLineEdit, QPlainTextEdit#AiPrompt {{
     background-color: {theme.input_bg};
     color: {theme.text_primary};
     border: 1px solid {theme.input_border};
@@ -313,11 +318,11 @@ QLineEdit[readOnly="true"] {{
     background-color: {theme.input_readonly_bg};
 }}
 
-QLineEdit:hover {{
+QLineEdit:hover, QPlainTextEdit#AiPrompt:hover {{
     border-color: {theme.input_hover_border};
 }}
 
-QLineEdit:focus {{
+QLineEdit:focus, QPlainTextEdit#AiPrompt:focus {{
     border: 1.5px solid {theme.input_focus_border};
     padding: 5.5px 9.5px;
 }}
@@ -427,7 +432,7 @@ QPushButton[segment="true"] {{
     color: {theme.text_secondary};
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 6px 14px;
+    padding: 6px 10px;
     font-size: 9.5pt;
     font-weight: 600;
 }}
