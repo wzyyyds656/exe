@@ -283,9 +283,13 @@ QLabel#MutedText {{
     background: transparent;
 }}
 
-QLabel#AiSettingsError {{
-    color: {theme.status_problem_fg};
+QLabel#AiSettingsFeedback {{
+    color: {theme.text_secondary};
     background: transparent;
+}}
+
+QLabel#AiSettingsFeedback[error="true"] {{
+    color: {theme.status_problem_fg};
 }}
 
 QLabel#SummaryBadge {{
@@ -349,6 +353,18 @@ QComboBox:disabled {{
     background-color: {theme.secondary_disabled_bg};
     color: {theme.secondary_disabled_text};
     border-color: {theme.secondary_disabled_border};
+}}
+
+QComboBox#AiModelCombo QLineEdit {{
+    background: transparent;
+    color: {theme.text_primary};
+    border: none;
+    padding: 0;
+    min-height: 0;
+}}
+
+QComboBox#AiModelCombo QLineEdit:disabled {{
+    color: {theme.secondary_disabled_text};
 }}
 
 QComboBox::drop-down {{

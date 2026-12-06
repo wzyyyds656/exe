@@ -20,6 +20,15 @@ DEFAULT_URLS = {
     OPENAI_COMPATIBLE: "https://api.openai.com/v1",
     OLLAMA_NATIVE: "http://127.0.0.1:11434",
 }
+SERVICE_TEMPLATES = {
+    "OpenAI 官方": (OPENAI_COMPATIBLE, DEFAULT_URLS[OPENAI_COMPATIBLE]),
+    "DeepSeek": (OPENAI_COMPATIBLE, "https://api.deepseek.com/v1"),
+    "通义千问 DashScope（北京）": (OPENAI_COMPATIBLE, "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    "智谱 BigModel": (OPENAI_COMPATIBLE, "https://open.bigmodel.cn/api/paas/v4"),
+    "硅基流动 SiliconFlow": (OPENAI_COMPATIBLE, "https://api.siliconflow.cn/v1"),
+    "Gemini 兼容端点": (OPENAI_COMPATIBLE, "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "本地 Ollama": (OLLAMA_NATIVE, DEFAULT_URLS[OLLAMA_NATIVE]),
+}
 
 STYLE_CHINESE = "chinese"
 STYLE_DATE = "date"
@@ -43,6 +52,12 @@ class AiSettings:
     custom_prompt: str = ""
 
     def endpoint(self) -> str:
+        return self._endpoint("chat/completions", "chat")
+
+    def models_endpoint(self) -> str:
+        return self._endpoint("models", "tags")
+
+    def _endpoint(self, openai_route: str, ollama_route: str) -> str:
         if self.provider not in DEFAULT_URLS:
             raise ValueError("请选择有效的接口类型。")
         try:
@@ -65,22 +80,29 @@ class AiSettings:
 
         path = parsed.path.rstrip("/")
         if self.provider == OLLAMA_NATIVE:
-            if not path.endswith("/api/chat"):
-                path += "/chat" if path.endswith("/api") else "/api/chat"
-        elif not path.endswith("/chat/completions"):
-            path = (path or "/v1") + "/chat/completions"
+            for suffix in ("/api/chat", "/api/tags"):
+                if path.endswith(suffix):
+                    path = path.removesuffix(suffix) + "/api"
+                    break
+            path = (path if path.endswith("/api") else path + "/api") + "/" + ollama_route
+        else:
+            path = (path or "/v1").removesuffix("/chat/completions").removesuffix("/models")
+            path += "/" + openai_route
         return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
-    def validate(self) -> None:
+    def validate_connection(self) -> None:
         self.endpoint()
+        if any(not 33 <= ord(char) <= 126 for char in self.api_key):
+            raise ValueError("API Key 包含空格或无效字符。")
+
+    def validate(self) -> None:
+        self.validate_connection()
         if not self.model.strip():
             raise ValueError("请输入支持图片输入的模型名称。")
         if self.style not in NAMING_STYLES:
             raise ValueError("请选择有效的命名风格。")
         if self.style == STYLE_CUSTOM and not self.custom_prompt.strip():
             raise ValueError("请输入自定义命名要求。")
-        if any(not 33 <= ord(char) <= 126 for char in self.api_key):
-            raise ValueError("API Key 包含空格或无效字符。")
 
 
 class _Blob(ctypes.Structure):

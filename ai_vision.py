@@ -83,8 +83,12 @@ def _naming_instruction(settings: AiSettings, source: SourceFile) -> str:
 
 
 def build_request_body(settings: AiSettings, source: SourceFile, jpeg: bytes) -> bytes:
-    encoded = base64.b64encode(jpeg).decode("ascii")
     prompt = _BASE_PROMPT + "\n" + _naming_instruction(settings, source)
+    return vision_request_body(settings, prompt, jpeg)
+
+
+def vision_request_body(settings: AiSettings, prompt: str, jpeg: bytes) -> bytes:
+    encoded = base64.b64encode(jpeg).decode("ascii")
     if settings.provider == OLLAMA_NATIVE:
         message = {"role": "user", "content": prompt, "images": [encoded]}
     else:

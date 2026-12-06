@@ -121,6 +121,38 @@ class PreviewTests(FolderTest):
                     r.apply_preview([entry])
 
 
+class ManualPreviewTests(FolderTest):
+    def test_editing_checks_duplicates_and_hidden_occupied_names(self):
+        self.write("a.jpg")
+        self.write("b.jpg")
+        self.write("occupied.txt")
+        contents = r.read_folder(self.folder)
+        a, b = [source for source in contents.files if source.path.suffix == ".jpg"]
+        visible = replace(contents, files=(a, b))
+        options = r.RenameOptions(r.PREFIX, text="new-")
+        entries = r.build_preview(visible, options, manual_names={a: "NEW-B.JPG"})
+        self.assertEqual([entry.status for entry in entries], [r.CONFLICT, r.CONFLICT])
+        entries = r.build_preview(visible, options, manual_names={a: "occupied.txt", b: "fine.txt"})
+        self.assertEqual([entry.status for entry in entries], [r.CONFLICT, r.READY])
+
+    def test_manual_full_name_overrides_ai_and_respects_validation_and_exclusion(self):
+        self.write("source.jpg")
+        contents = r.read_folder(self.folder)
+        source = contents.files[0]
+        options = r.RenameOptions(r.AI_NAME, extension_mode=r.EXTENSION_UPPER)
+        for name, status in (
+            ("精修.png", r.READY), ("source.jpg", r.UNCHANGED), ("", r.INVALID),
+            ("CON.txt", r.INVALID), ("../escape.jpg", r.INVALID),
+        ):
+            with self.subTest(name=name):
+                entry, = r.build_preview(
+                    contents, options, ai_suggested_stems={source: "AI建议"}, manual_names={source: name},
+                )
+                self.assertEqual((entry.target_name, entry.status), (name, status))
+        entry, = r.build_preview(contents, options, ["source.jpg"], manual_names={source: "精修.png"})
+        self.assertEqual((entry.target_name, entry.status, entry.checked), ("source.jpg", r.UNCHANGED, False))
+
+
 class RemoveCharactersTests(FolderTest):
     def test_inclusive_range_from_start_or_end(self):
         self.write("甲乙丙丁戊己.JPG")
@@ -170,6 +202,41 @@ class RemoveCharactersTests(FolderTest):
 
 @unittest.skipUnless(os.name == "nt", "真实文件改名事务在 Windows 上运行")
 class TransactionTests(FolderTest):
+    def test_undo_redo_and_second_undo_reapply_a_swap(self):
+        self.write("a.txt", b"A")
+        self.write("b.txt", b"B")
+        contents = r.read_folder(self.folder)
+        by_name = {source.path.name: source for source in contents.files}
+        entries = r.build_preview(
+            contents, r.RenameOptions(r.FIND_REPLACE),
+            manual_names={by_name["a.txt"]: "b.txt", by_name["b.txt"]: "a.txt"},
+        )
+        undo_plan = r.apply_preview(entries)
+        self.assertEqual(self.files(), {"a.txt": b"B", "b.txt": b"A"})
+        redo_plan = r.undo_rename(undo_plan)
+        self.assertEqual(self.files(), {"a.txt": b"A", "b.txt": b"B"})
+        undo_plan = r.redo_rename(redo_plan)
+        self.assertEqual(self.files(), {"a.txt": b"B", "b.txt": b"A"})
+        r.undo_rename(undo_plan)
+        self.assertEqual(self.files(), {"a.txt": b"A", "b.txt": b"B"})
+
+    def test_redo_checks_target_and_source_changes_after_undo(self):
+        self.write("a.txt", b"original")
+        redo_plan = r.undo_rename(r.apply_preview(self.preview(r.PREFIX, text="new-")))
+        occupied = self.write("new-a.txt", b"external")
+        with self.assertRaises(r.RenameTransactionError):
+            r.redo_rename(redo_plan)
+        self.assertEqual(self.files(), {"a.txt": b"original", "new-a.txt": b"external"})
+        occupied.unlink()
+        r.redo_rename(redo_plan)
+        self.assertEqual(self.files(), {"new-a.txt": b"original"})
+
+        redo_plan = r.undo_rename(r.apply_preview(self.preview(r.PREFIX, text="second-")))
+        self.write("new-a.txt", b"edited outside the application")
+        with self.assertRaises(r.RenameTransactionError):
+            r.redo_rename(redo_plan)
+        self.assertEqual(self.files(), {"new-a.txt": b"edited outside the application"})
+
     def test_batch_and_undo_preserve_contents_and_exclusions(self):
         self.write("1.JPG", b"first")
         self.write("2.JPG", b"second")

@@ -17,6 +17,7 @@ class PreviewPanel(QtWidgets.QFrame):
     check_changed = QtCore.Signal(str, bool)
     check_all = QtCore.Signal(bool)
     move_requested = QtCore.Signal(int)
+    name_edited = QtCore.Signal(object, str)
 
     def __init__(self, theme: ThemePalette, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -167,7 +168,9 @@ class PreviewPanel(QtWidgets.QFrame):
         self.table.setObjectName("PreviewTable")
         self.table.setHorizontalHeaderLabels(["勾选", "原文件名", "新文件名预览", "状态"])
         self.table.setAlternatingRowColors(True)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
+        )
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setShowGrid(False)
@@ -185,13 +188,20 @@ class PreviewPanel(QtWidgets.QFrame):
         header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 64)
         self.table.setColumnWidth(3, 118)
+        self.table.horizontalHeaderItem(2).setToolTip("双击或按 F2 编辑完整文件名（含扩展名）。")
         self.table.horizontalHeaderItem(3).setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         return self.table
 
     def _on_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
-        if self._interaction_enabled and item.column() == 0:
+        if not self._interaction_enabled:
+            return
+        if item.column() == 0:
             name = self.table.item(item.row(), 1).text()
             self.check_changed.emit(name, item.checkState() == QtCore.Qt.CheckState.Checked)
+        elif item.column() == 2:
+            entry = self._last_entries[item.row()]
+            if entry.checked and item.text() != entry.target_name:
+                self.name_edited.emit(entry.source, item.text())
 
     def set_interaction_enabled(self, enabled: bool) -> None:
         self._interaction_enabled = enabled
@@ -199,11 +209,18 @@ class PreviewPanel(QtWidgets.QFrame):
         with QtCore.QSignalBlocker(self.table):
             for row in range(self.table.rowCount()):
                 self.table.item(row, 0).setFlags(self._checkbox_flags())
+                self.table.item(row, 2).setFlags(self._name_flags(self._last_entries[row].checked))
 
     def _checkbox_flags(self) -> QtCore.Qt.ItemFlag:
         flags = QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
         if self._interaction_enabled:
             flags |= QtCore.Qt.ItemFlag.ItemIsUserCheckable
+        return flags
+
+    def _name_flags(self, checked: bool = False) -> QtCore.Qt.ItemFlag:
+        flags = QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+        if self._interaction_enabled and checked:
+            flags |= QtCore.Qt.ItemFlag.ItemIsEditable
         return flags
 
     def selected_row(self) -> int:
@@ -287,10 +304,13 @@ class PreviewPanel(QtWidgets.QFrame):
         checkbox.setFlags(self._checkbox_flags())
         checkbox.setCheckState(QtCore.Qt.CheckState.Checked if entry.checked else QtCore.Qt.CheckState.Unchecked)
         old_item = QtWidgets.QTableWidgetItem(entry.source.path.name)
+        old_item.setFlags(self._name_flags())
         old_item.setToolTip(entry.source.path.name)
-        new_item = QtWidgets.QTableWidgetItem(entry.target_name or "（空）")
-        new_item.setToolTip(entry.target_name)
+        new_item = QtWidgets.QTableWidgetItem(entry.target_name)
+        new_item.setFlags(self._name_flags(entry.checked))
+        new_item.setToolTip(f"{entry.target_name}\n双击或按 F2 编辑完整文件名（含扩展名）。" if entry.checked else entry.target_name)
         status_item = QtWidgets.QTableWidgetItem("识别失败" if entry.detail else entry.status)
+        status_item.setFlags(self._name_flags())
         status_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         if entry.detail:
             status_item.setToolTip(entry.detail)

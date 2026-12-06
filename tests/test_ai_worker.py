@@ -16,13 +16,20 @@ from renamer import read_folder
 class FixtureEndpoint:
     def __init__(self, respond):
         self.requests = []
+        self.authorization = []
         self.respond = respond
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(handler):
+                handler.respond(None)
+
             def do_POST(handler):
                 length = int(handler.headers["Content-Length"])
-                request = json.loads(handler.rfile.read(length))
+                handler.respond(json.loads(handler.rfile.read(length)))
+
+            def respond(handler, request):
                 self.requests.append((handler.path, request))
+                self.authorization.append(handler.headers.get("Authorization"))
                 status, payload, headers = self.respond(len(self.requests))
                 data = json.dumps(payload).encode("utf-8")
                 handler.send_response(status)

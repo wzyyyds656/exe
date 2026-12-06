@@ -1,3 +1,7 @@
+param(
+    [string]$DistPath = (Join-Path $PSScriptRoot 'dist')
+)
+
 $ErrorActionPreference = 'Stop'
 $previousModulePath = $env:PYTHONPATH
 $previousCachePath = $env:PYINSTALLER_CONFIG_DIR
@@ -43,9 +47,9 @@ try {
     )
     $excludeArgs = foreach ($mod in $excludeModules) { '--exclude-module', $mod }
 
-    python -m PyInstaller --clean --noconfirm --onefile --windowed --name FileRenamer --specpath build @excludeArgs app.py
+    python -m PyInstaller --clean --noconfirm --onefile --windowed --name FileRenamer --specpath build --distpath $DistPath @excludeArgs app.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller could not build FileRenamer.exe.' }
-    Write-Host 'Built dist\FileRenamer.exe'
+    Write-Host "Built $(Join-Path $DistPath 'FileRenamer.exe')"
 }
 finally {
     $env:PYTHONPATH = $previousModulePath

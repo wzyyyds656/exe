@@ -274,10 +274,12 @@ def build_preview(
     excluded: Collection[str] = (),
     *,
     ai_suggested_stems: Mapping[SourceFile, str] | None = None,
+    manual_names: Mapping[SourceFile, str] | None = None,
 ) -> list[PreviewEntry]:
     """Check conflicts against the folder snapshot, including directories."""
     validate_options(options)
     entries = []
+    manual_names = manual_names or {}
     moving: Counter[str] = Counter()
     targets: Counter[str] = Counter()
     replacement = (
@@ -289,29 +291,35 @@ def build_preview(
             entries.append(PreviewEntry(source, source.path.name, UNCHANGED, checked=False))
             continue
 
-        if options.mode == AI_NAME:
-            stem = (ai_suggested_stems or {}).get(source) if is_ai_image(source) else None
-            if stem is None:
-                entries.append(PreviewEntry(source, source.path.name, UNCHANGED))
-                continue
+        if source in manual_names:
+            name = manual_names[source]
+            valid = _valid_name(name)
+            index += 1
         else:
-            try:
-                stem = _target_stem(source, index, options)
-            except (OverflowError, OSError):
-                entries.append(PreviewEntry(source, "", INVALID))
-                continue
-        index += 1
-        suffix = source.path.suffix
-        if options.extension_mode == EXTENSION_LOWER:
-            suffix = suffix.lower()
-        elif options.extension_mode == EXTENSION_UPPER:
-            suffix = suffix.upper()
-        elif options.extension_mode == EXTENSION_REPLACE:
-            suffix = replacement
-        name = stem + suffix
+            if options.mode == AI_NAME:
+                stem = (ai_suggested_stems or {}).get(source) if is_ai_image(source) else None
+                if stem is None:
+                    entries.append(PreviewEntry(source, source.path.name, UNCHANGED))
+                    continue
+            else:
+                try:
+                    stem = _target_stem(source, index, options)
+                except (OverflowError, OSError):
+                    entries.append(PreviewEntry(source, "", INVALID))
+                    continue
+            index += 1
+            suffix = source.path.suffix
+            if options.extension_mode == EXTENSION_LOWER:
+                suffix = suffix.lower()
+            elif options.extension_mode == EXTENSION_UPPER:
+                suffix = suffix.upper()
+            elif options.extension_mode == EXTENSION_REPLACE:
+                suffix = replacement
+            name = stem + suffix
+            valid = bool(stem) and _valid_name(name)
         if name == source.path.name:
             status = UNCHANGED
-        elif not stem or not _valid_name(name):
+        elif not valid:
             status = INVALID
         else:
             status = READY
@@ -427,6 +435,16 @@ def apply_preview(entries: list[PreviewEntry]) -> list[RenamePair]:
     return _transactional_rename(pairs)
 
 
-def undo_rename(pairs: list[RenamePair]) -> None:
-    reverse_pairs = [RenamePair(pair.new_path, pair.old_path, pair.stamp) for pair in pairs]
-    _transactional_rename(reverse_pairs)
+def undo_rename(pairs: list[RenamePair]) -> list[RenamePair]:
+    """Undo a batch and return a forward plan stamped after the undo."""
+    restored = _transactional_rename(_reverse_pairs(pairs))
+    return _reverse_pairs(restored)
+
+
+def redo_rename(pairs: list[RenamePair]) -> list[RenamePair]:
+    """Reapply the forward plan from undo_rename and return a fresh undo history."""
+    return _transactional_rename(pairs)
+
+
+def _reverse_pairs(pairs: list[RenamePair]) -> list[RenamePair]:
+    return [RenamePair(pair.new_path, pair.old_path, pair.stamp) for pair in pairs]

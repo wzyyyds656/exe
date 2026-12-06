@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ai_config import AiConfigStore, AiSettings
 from ai_session import AiSession
+from app_config import AppStateStore
 from presets import PresetStore
 from renamer import (
     AI_NAME,
@@ -25,6 +26,7 @@ from renamer import (
     build_preview,
     is_ai_image,
     read_folder,
+    redo_rename,
     sort_files,
     undo_rename,
     validate_options,
@@ -61,7 +63,11 @@ def _first_dropped_folder(mime_data: QtCore.QMimeData) -> Path | None:
 
 class FileRenamerWindow(QtWidgets.QMainWindow):
     def __init__(
-        self, *, preset_store: PresetStore | None = None, ai_config_store: AiConfigStore | None = None
+        self,
+        *,
+        preset_store: PresetStore | None = None,
+        ai_config_store: AiConfigStore | None = None,
+        state_store: AppStateStore | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("文件批量重命名")
@@ -75,14 +81,18 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self._folder_path: Path | None = None
         self._excluded_names: set[str] = set()
         self._manual_order: list[str] = []
+        self._manual_names: dict[SourceFile, str] = {}
         self.entries: list[PreviewEntry] = []
         self.last_rename: list[RenamePair] | None = None
+        self._redo_plan: list[RenamePair] | None = None
         self.busy = False
         self.ai_session = AiSession(self)
         self.ai_session.progress.connect(self._ai_progress)
         self.ai_session.updated.connect(self._refresh_preview)
         self.ai_session.finished.connect(self._ai_finished)
         self._ai_config_store = ai_config_store if ai_config_store is not None else AiConfigStore()
+        self._state_store = state_store if state_store is not None else AppStateStore()
+        self._last_folder = self._state_store.load_last_folder()
         self._ai_load_error = ""
         self._close_after_ai = False
         try:
@@ -131,6 +141,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.preview_panel.check_changed.connect(self._check_file)
         self.preview_panel.check_all.connect(self._check_visible_files)
         self.preview_panel.move_requested.connect(self._move_selected_file)
+        self.preview_panel.name_edited.connect(self._edit_name)
         body_layout.addWidget(self.preview_panel, 1)
 
         body_layout.addLayout(self._build_bottom_bar())
@@ -222,6 +233,12 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.undo_button.setEnabled(False)
         self.undo_button.clicked.connect(self._undo)
 
+        self.redo_button = QtWidgets.QPushButton("重做改名")
+        self.redo_button.setObjectName("SecondaryButton")
+        self.redo_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.redo_button.setEnabled(False)
+        self.redo_button.clicked.connect(self._redo)
+
         self.apply_button = QtWidgets.QPushButton("执行改名")
         self.apply_button.setObjectName("PrimaryButton")
         self.apply_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -230,6 +247,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
 
         row.addWidget(self.status_label, 1)
         row.addWidget(self.undo_button)
+        row.addWidget(self.redo_button)
         row.addWidget(self.apply_button)
         return row
 
@@ -282,6 +300,14 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.apply_button.setEnabled(False)
         self._preview_timer.start()
 
+    def _initial_folder_for_dialog(self) -> str:
+        current = self.folder_input.text().strip()
+        if current and Path(current).is_dir():
+            return current
+        if self._last_folder and Path(self._last_folder).is_dir():
+            return self._last_folder
+        return ""
+
     def _choose_folder(self) -> None:
         if self.busy:
             return
@@ -290,7 +316,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             selected = QtWidgets.QFileDialog.getExistingDirectory(
                 self,
                 "选择包含待改名文件的文件夹",
-                self.folder_input.text() or "",
+                self._initial_folder_for_dialog(),
             )
         finally:
             self.busy = False
@@ -311,6 +337,9 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         if folder_changed:
             self._excluded_names.clear()
             self._manual_order.clear()
+            self._manual_names.clear()
+            self._redo_plan = None
+            self._update_history_buttons()
             self.ai_session.clear()
             self.preview_panel.table.clearSelection()
         self._folder_path = path
@@ -324,16 +353,20 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             self.preview_panel.set_extensions(set())
             QtWidgets.QMessageBox.critical(self, "读取文件夹失败", str(error))
             return "读取失败，请重新选择文件夹。"
+        self._last_folder = str(path)
+        try:
+            self._state_store.save_last_folder(path)
+        except OSError:
+            pass
         names = {source.path.name for source in self.contents.files}
         self._excluded_names.intersection_update(names)
         self._manual_order = [name for name in self._manual_order if name in names]
         extensions = {source.path.suffix.lower() for source in self.contents.files}
         self.preview_panel.set_extensions(extensions, reset=folder_changed)
-        if self.ai_session.suggestions or self.ai_session.errors:
-            current = set(self.contents.files)
-            for records in (self.ai_session.suggestions, self.ai_session.errors):
-                for source in records.keys() - current:
-                    del records[source]
+        current = set(self.contents.files)
+        for records in (self.ai_session.suggestions, self.ai_session.errors, self._manual_names):
+            for source in records.keys() - current:
+                del records[source]
         return f"已读取 {len(self.contents.files)} 个文件。"
 
     def _load_folder(self) -> None:
@@ -349,6 +382,9 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
                 before, after = (pair.new_path, pair.old_path) if undo else (pair.old_path, pair.new_path)
                 renamed[before.name] = after.name
         self._manual_order = [renamed.get(name, name) for name in self._manual_order]
+        self._manual_names = {
+            source: name for source, name in self._manual_names.items() if source.path.name not in renamed
+        }
         self._read_selected_folder()
         self.status_label.setText(
             message if self.contents is not None else "读取文件夹失败，请重新选择。"
@@ -391,6 +427,12 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         else:
             self._excluded_names.update(names)
         self._refresh_preview()
+
+    def _edit_name(self, source: SourceFile, name: str) -> None:
+        self._manual_names[source] = name
+        self.apply_button.setEnabled(False)
+        # Let the table finish committing the editor before rebuilding its items.
+        QtCore.QTimer.singleShot(0, self._refresh_preview)
 
     def _move_selected_file(self, step: int) -> None:
         row = self.preview_panel.selected_row()
@@ -443,7 +485,8 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             options = self.rule_panel.build_options()
             visible_contents = replace(self.contents, files=files)
             self.entries = build_preview(
-                visible_contents, options, self._excluded_names, ai_suggested_stems=self.ai_session.suggestions
+                visible_contents, options, self._excluded_names,
+                ai_suggested_stems=self.ai_session.suggestions, manual_names=self._manual_names,
             )
         except ValueError as error:
             self.preview_panel.show_empty(
@@ -459,7 +502,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             if self.ai_session.errors:
                 self.entries = [
                     replace(entry, detail=self.ai_session.errors.get(entry.source, ""))
-                    if entry.checked else entry for entry in self.entries
+                    if entry.checked and entry.source not in self._manual_names else entry for entry in self.entries
                 ]
         ready_count, issue_count = self.preview_panel.show_entries(self.entries)
         if ready_count and not issue_count and not running:
@@ -508,7 +551,12 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.preview_panel.set_interaction_enabled(not running)
         self.choose_button.setEnabled(not running)
         self.reload_button.setEnabled(not running)
-        self.undo_button.setEnabled(not running and bool(self.last_rename))
+        self._update_history_buttons()
+
+    def _update_history_buttons(self) -> None:
+        available = not self.ai_session.running
+        self.undo_button.setEnabled(available and bool(self.last_rename))
+        self.redo_button.setEnabled(available and bool(self._redo_plan))
 
     def _ai_progress(self, current: int, total: int) -> None:
         self.status_label.setText(f"正在识别 {current}/{total}…")
@@ -545,12 +593,14 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             )
             if answer != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
+            self._redo_plan = None
+            self._update_history_buttons()
             self.last_rename = apply_preview(entries)
         except (OSError, RenameTransactionError) as error:
             QtWidgets.QMessageBox.critical(self, "改名失败", str(error))
             self._load_folder()
         else:
-            self.undo_button.setEnabled(True)
+            self._update_history_buttons()
             self._refresh_after_operation(f"已改名 {count} 个文件。", self.last_rename)
         finally:
             self.busy = False
@@ -560,15 +610,32 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             return
         self.busy = True
         try:
-            undo_rename(self.last_rename)
+            redo_plan = undo_rename(self.last_rename)
         except (OSError, RenameTransactionError) as error:
             QtWidgets.QMessageBox.critical(self, "撤销失败", str(error))
             self._load_folder()
         else:
             pairs = self.last_rename
             self.last_rename = None
-            self.undo_button.setEnabled(False)
+            self._redo_plan = redo_plan
+            self._update_history_buttons()
             self._refresh_after_operation(f"已还原 {len(pairs)} 个文件的名称。", pairs, undo=True)
+        finally:
+            self.busy = False
+
+    def _redo(self) -> None:
+        if self.busy or not self._redo_plan:
+            return
+        self.busy = True
+        try:
+            self.last_rename = redo_rename(self._redo_plan)
+        except (OSError, RenameTransactionError) as error:
+            QtWidgets.QMessageBox.critical(self, "重做失败", str(error))
+            self._load_folder()
+        else:
+            self._redo_plan = None
+            self._update_history_buttons()
+            self._refresh_after_operation(f"已重做 {len(self.last_rename)} 个文件的改名。", self.last_rename)
         finally:
             self.busy = False
 
