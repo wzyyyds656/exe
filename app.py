@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from presets import PresetStore
 from renamer import (
     READY,
     FolderContents,
@@ -53,11 +54,11 @@ def _first_dropped_folder(mime_data: QtCore.QMimeData) -> Path | None:
 
 
 class FileRenamerWindow(QtWidgets.QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, *, preset_store: PresetStore | None = None) -> None:
         super().__init__()
         self.setWindowTitle("文件批量重命名")
-        self.resize(1040, 680)
-        self.setMinimumSize(820, 620)
+        self.resize(1040, 720)
+        self.setMinimumSize(820, 660)
         self.setAcceptDrops(True)
 
         self._dark_mode = False
@@ -75,11 +76,11 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._refresh_preview)
 
-        self._build_ui()
+        self._build_ui(preset_store)
         self._apply_theme()
         self._refresh_preview()
 
-    def _build_ui(self) -> None:
+    def _build_ui(self, preset_store: PresetStore | None) -> None:
         central = QtWidgets.QWidget()
         central.setObjectName("CentralRoot")
         self.setCentralWidget(central)
@@ -97,7 +98,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
 
         body_layout.addWidget(self._build_folder_card())
 
-        self.rule_panel = RulePanel(self._theme)
+        self.rule_panel = RulePanel(self._theme, preset_store=preset_store)
         self.rule_panel.changed.connect(self._schedule_preview)
         body_layout.addWidget(self.rule_panel)
 

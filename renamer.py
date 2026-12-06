@@ -8,7 +8,7 @@ import stat
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -18,7 +18,14 @@ PREFIX = "添加前缀"
 SUFFIX = "添加后缀"
 NUMBER = "按序号编号"
 FILE_DATE = "插入文件日期"
-MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE)
+REMOVE_CHARS = "删除字符"
+MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE, REMOVE_CHARS)
+
+REMOVE_NONE = "none"
+REMOVE_FROM_START = "start"
+REMOVE_FROM_END = "end"
+REMOVE_ORIGINS = (REMOVE_NONE, REMOVE_FROM_START, REMOVE_FROM_END)
+MAX_NAME_POSITION = 255
 
 EXTENSION_KEEP = "保持不变"
 EXTENSION_LOWER = "统一转小写"
@@ -36,6 +43,8 @@ _DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
 _DEVICE_NAMES.update(f"{port}{digit}" for port in ("COM", "LPT") for digit in "123456789¹²³")
 _TEMPORARY_NAME = re.compile(r"\.renamer-[0-9a-f]{32}\.tmp", re.IGNORECASE)
 _NUMBER_PART = re.compile(r"([0-9]+)")
+_BRACKETS = dict(zip("[【(（{［", "]】)）}］"))
+_CLOSING_BRACKETS = frozenset(_BRACKETS.values())
 
 
 @dataclass(frozen=True)
@@ -53,6 +62,10 @@ class RenameOptions:
     extension: str = ""
     date_use_created: bool = False
     date_as_suffix: bool = False
+    remove_origin: str = REMOVE_NONE
+    remove_start: int = 1
+    remove_end: int = 1
+    remove_brackets: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +146,34 @@ def sort_files(
     return tuple(ordered)
 
 
+def _without_bracketed_text(stem: str) -> str:
+    """Keep unmatched brackets and remove correctly matched spans, including nesting."""
+    characters: list[str] = []
+    openings: list[tuple[str, int]] = []
+    for char in stem:
+        if char in _BRACKETS:
+            openings.append((_BRACKETS[char], len(characters)))
+        elif char in _CLOSING_BRACKETS and openings:
+            expected, start = openings.pop()
+            if char == expected:
+                del characters[start:]
+                continue
+            openings.clear()
+        characters.append(char)
+    return "".join(characters)
+
+
+def _remove_characters(stem: str, options: RenameOptions) -> str:
+    if options.remove_origin != REMOVE_NONE:
+        length = len(stem)
+        start = min(options.remove_start - 1, length)
+        end = min(options.remove_end, length)
+        if options.remove_origin == REMOVE_FROM_END:
+            start, end = length - end, length - start
+        stem = stem[:start] + stem[end:]
+    return _without_bracketed_text(stem) if options.remove_brackets else stem
+
+
 def _target_stem(source: SourceFile, index: int, options: RenameOptions) -> str:
     stem = source.path.stem
     match options.mode:
@@ -155,6 +196,8 @@ def _target_stem(source: SourceFile, index: int, options: RenameOptions) -> str:
             timestamp = stamp.created_ns if options.date_use_created else stamp.modified_ns
             date = datetime.fromtimestamp(timestamp // 1_000_000_000).date().isoformat()
             return f"{stem}_{date}" if options.date_as_suffix else f"{date}_{stem}"
+        case "删除字符":
+            return _remove_characters(stem, options)
         case _:
             raise ValueError(f"不支持的改名规则：{options.mode}")
 
@@ -172,16 +215,30 @@ def _valid_name(name: str) -> bool:
 
 
 def _replacement_extension(value: str) -> str:
-    extension = value.strip().removeprefix(".")
-    if not extension or extension.startswith(".") or not _valid_name(f"x.{extension}"):
-        raise ValueError("请输入有效的目标扩展名，例如 jpg 或 .jpg。")
-    return f".{extension}"
+    return "." + value.strip().removeprefix(".")
+
+
+def validate_options(options: RenameOptions) -> None:
+    if options.mode not in MODES or options.extension_mode not in EXTENSION_MODES:
+        raise ValueError("无法识别改名规则或扩展名选项。")
+    if options.extension_mode == EXTENSION_REPLACE:
+        suffix = _replacement_extension(options.extension)
+        if suffix.startswith("..") or not _valid_name(f"x{suffix}"):
+            raise ValueError("请输入有效的目标扩展名，例如 jpg 或 .jpg。")
+    if options.mode == REMOVE_CHARS:
+        if options.remove_origin not in REMOVE_ORIGINS:
+            raise ValueError("请选择有效的删除方向。")
+        if options.remove_origin != REMOVE_NONE and not (
+            1 <= options.remove_start <= options.remove_end <= MAX_NAME_POSITION
+        ):
+            raise ValueError(f"删除位置须在 1 至 {MAX_NAME_POSITION} 之间，且起始位不能大于结束位。")
 
 
 def build_preview(
     contents: FolderContents, options: RenameOptions, excluded: Collection[str] = ()
 ) -> list[PreviewEntry]:
     """Check conflicts against the folder snapshot, including directories."""
+    validate_options(options)
     entries = []
     moving: Counter[str] = Counter()
     targets: Counter[str] = Counter()
@@ -225,13 +282,17 @@ def build_preview(
     return entries
 
 
-def _ensure_current(path: Path, stamp: FileStamp) -> None:
+def _ensure_current(path: Path, stamp: FileStamp, *, allow_created_change: bool = False) -> FileStamp:
     try:
         info = path.lstat()
     except FileNotFoundError:
         raise RenameTransactionError(f"找不到文件：{path}") from None
-    if not stat.S_ISREG(info.st_mode) or FileStamp.from_stat(info) != stamp:
+    current = FileStamp.from_stat(info)
+    if allow_created_change:
+        stamp = replace(stamp, created_ns=current.created_ns)
+    if not stat.S_ISREG(info.st_mode) or current != stamp:
         raise RenameTransactionError(f"文件自上次读取后已变化：{path}")
+    return current
 
 
 def _validate_pairs(pairs: list[RenamePair]) -> None:
@@ -255,26 +316,31 @@ def _validate_pairs(pairs: list[RenamePair]) -> None:
 
 
 def _move(source: Path, target: Path, stamp: FileStamp) -> None:
-    _ensure_current(source, stamp)
+    # NTFS may assign the previous creation time for a name reused by our moves.
+    _ensure_current(source, stamp, allow_created_change=True)
     # Windows Path.rename fails if the destination exists, even after validation.
     source.rename(target)
 
 
-def _transactional_rename(pairs: list[RenamePair]) -> None:
+def _transactional_rename(pairs: list[RenamePair]) -> list[RenamePair]:
     if os.name != "nt":
         raise RenameTransactionError("批量改名功能需要在 Windows 上运行。")
     _validate_pairs(pairs)
     staged: list[tuple[RenamePair, Path]] = []
     completed: list[tuple[RenamePair, Path]] = []
+    renamed: list[RenamePair] = []
 
     try:
         for pair in pairs:
             temporary = pair.old_path.with_name(f".renamer-{uuid.uuid4().hex}.tmp")
+            _ensure_current(pair.old_path, pair.stamp)
             _move(pair.old_path, temporary, pair.stamp)
             staged.append((pair, temporary))
         for pair, temporary in staged:
             _move(temporary, pair.new_path, pair.stamp)
             completed.append((pair, temporary))
+            stamp = _ensure_current(pair.new_path, pair.stamp, allow_created_change=True)
+            renamed.append(replace(pair, stamp=stamp))
     except (OSError, RenameTransactionError) as error:
         pending = {pair: temporary for pair, temporary in staged}
         for pair, temporary in reversed(completed):
@@ -299,6 +365,7 @@ def _transactional_rename(pairs: list[RenamePair]) -> None:
                 f"操作中断，部分文件需要手动恢复。\n{error}\n\n请检查以下位置和原文件名。\n{mappings}"
             ) from error
         raise RenameTransactionError(f"操作中断，已经还原本次更改。\n{error}") from error
+    return renamed
 
 
 def apply_preview(entries: list[PreviewEntry]) -> list[RenamePair]:
@@ -309,8 +376,7 @@ def apply_preview(entries: list[PreviewEntry]) -> list[RenamePair]:
         for entry in entries
         if entry.status == READY
     ]
-    _transactional_rename(pairs)
-    return pairs
+    return _transactional_rename(pairs)
 
 
 def undo_rename(pairs: list[RenamePair]) -> None:

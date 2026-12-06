@@ -5,8 +5,8 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from renamer import READY, UNCHANGED, PreviewEntry
+from ui_controls import ModernComboBox
 from ui_theme import ThemePalette
-from ui_widgets import ModernComboBox
 
 
 class PreviewPanel(QtWidgets.QFrame):
