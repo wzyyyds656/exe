@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 
 
 @dataclass(frozen=True)
@@ -322,6 +322,53 @@ QLineEdit:focus {{
     padding: 5.5px 9.5px;
 }}
 
+QComboBox {{
+    background-color: {theme.input_bg};
+    color: {theme.text_primary};
+    border: 1px solid {theme.input_border};
+    border-radius: 8px;
+    padding: 5px 25px 5px 9px;
+    min-height: 20px;
+    font-size: 9.5pt;
+}}
+
+QComboBox:hover {{
+    border-color: {theme.input_hover_border};
+}}
+
+QComboBox:focus {{
+    border-color: {theme.input_focus_border};
+}}
+
+QComboBox:disabled {{
+    background-color: {theme.secondary_disabled_bg};
+    color: {theme.secondary_disabled_text};
+    border-color: {theme.secondary_disabled_border};
+}}
+
+QComboBox::drop-down {{
+    subcontrol-origin: border;
+    subcontrol-position: center right;
+    width: 23px;
+    border: none;
+}}
+
+QComboBox::down-arrow {{
+    image: none;
+    width: 0;
+    height: 0;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {theme.input_bg};
+    color: {theme.text_primary};
+    border: 1px solid {theme.input_border};
+    selection-background-color: {theme.table_selected_bg};
+    selection-color: {theme.table_selected_text};
+    outline: none;
+    padding: 2px;
+}}
+
 QFrame#StepperBox {{
     background-color: {theme.input_bg};
     border: 1px solid {theme.input_border};
@@ -419,6 +466,10 @@ QPushButton#SecondaryButton:disabled {{
     background-color: {theme.secondary_disabled_bg};
     color: {theme.secondary_disabled_text};
     border-color: {theme.secondary_disabled_border};
+}}
+
+QPushButton#SecondaryButton[compact="true"] {{
+    padding: 6px 10px;
 }}
 
 QPushButton#PrimaryButton {{

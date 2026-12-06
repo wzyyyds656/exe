@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -15,13 +16,16 @@ from renamer import (
     PreviewEntry,
     RenamePair,
     RenameTransactionError,
+    SourceFile,
     apply_preview,
     build_preview,
     read_folder,
+    sort_files,
     undo_rename,
 )
+from ui_preview import PreviewPanel
 from ui_theme import APP_VERSION, build_stylesheet, get_theme
-from ui_widgets import PreviewPanel, RulePanel
+from ui_widgets import RulePanel
 
 
 def _enable_windows_high_dpi() -> None:
@@ -53,12 +57,15 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle("文件批量重命名")
         self.resize(1040, 680)
-        self.setMinimumSize(820, 560)
+        self.setMinimumSize(820, 620)
         self.setAcceptDrops(True)
 
         self._dark_mode = False
         self._theme = get_theme(self._dark_mode)
         self.contents: FolderContents | None = None
+        self._folder_path: Path | None = None
+        self._excluded_names: set[str] = set()
+        self._manual_order: list[str] = []
         self.entries: list[PreviewEntry] = []
         self.last_rename: list[RenamePair] | None = None
         self.busy = False
@@ -95,6 +102,11 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         body_layout.addWidget(self.rule_panel)
 
         self.preview_panel = PreviewPanel(self._theme)
+        self.preview_panel.sort_changed.connect(self._refresh_preview)
+        self.preview_panel.filter_changed.connect(self._refresh_preview)
+        self.preview_panel.check_changed.connect(self._check_file)
+        self.preview_panel.check_all.connect(self._check_visible_files)
+        self.preview_panel.move_requested.connect(self._move_selected_file)
         body_layout.addWidget(self.preview_panel, 1)
 
         body_layout.addLayout(self._build_bottom_bar())
@@ -262,24 +274,86 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
     def _read_selected_folder(self) -> str:
         self.contents = None
         folder_text = self.folder_input.text().strip()
-        if not folder_text:
+        path = Path(folder_text).absolute() if folder_text else None
+        folder_changed = str(path) != str(self._folder_path)
+        if folder_changed:
+            self._excluded_names.clear()
+            self._manual_order.clear()
+            self.preview_panel.table.clearSelection()
+        self._folder_path = path
+
+        if path is None:
+            self.preview_panel.set_extensions(set())
             return "请选择或拖入一个文件夹。"
         try:
-            self.contents = read_folder(Path(folder_text))
+            self.contents = read_folder(path)
         except OSError as error:
+            self.preview_panel.set_extensions(set())
             QtWidgets.QMessageBox.critical(self, "读取文件夹失败", str(error))
             return "读取失败，请重新选择文件夹。"
+        names = {source.path.name for source in self.contents.files}
+        self._excluded_names.intersection_update(names)
+        self._manual_order = [name for name in self._manual_order if name in names]
+        extensions = {source.path.suffix.lower() for source in self.contents.files}
+        self.preview_panel.set_extensions(extensions, reset=folder_changed)
         return f"已读取 {len(self.contents.files)} 个文件。"
 
     def _load_folder(self) -> None:
         self.status_label.setText(self._read_selected_folder())
         self._refresh_preview()
 
-    def _refresh_after_operation(self, message: str) -> None:
+    def _refresh_after_operation(self, message: str, pairs: list[RenamePair], undo: bool = False) -> None:
+        renamed = {}
+        for pair in pairs:
+            if pair.old_path.parent == self._folder_path:
+                before, after = (pair.new_path, pair.old_path) if undo else (pair.old_path, pair.new_path)
+                renamed[before.name] = after.name
+        self._manual_order = [renamed.get(name, name) for name in self._manual_order]
         self._read_selected_folder()
         self.status_label.setText(
             message if self.contents is not None else "读取文件夹失败，请重新选择。"
         )
+        self._refresh_preview()
+
+    def _ordered_files(self) -> tuple[SourceFile, ...]:
+        if self.contents is None:
+            return ()
+        field = self.preview_panel.sort_field.currentData()
+        if field is not None:
+            return sort_files(self.contents.files, field, self.preview_panel.sort_direction.currentData())
+
+        by_name = {source.path.name: source for source in self.contents.files}
+        ordered = [by_name.pop(name) for name in self._manual_order if name in by_name]
+        ordered.extend(by_name.values())
+        return tuple(ordered)
+
+    def _check_file(self, name: str, checked: bool) -> None:
+        if checked:
+            self._excluded_names.discard(name)
+        else:
+            self._excluded_names.add(name)
+        self._schedule_preview()
+
+    def _check_visible_files(self, checked: bool) -> None:
+        names = {entry.source.path.name for entry in self.entries}
+        if checked:
+            self._excluded_names.difference_update(names)
+        else:
+            self._excluded_names.update(names)
+        self._refresh_preview()
+
+    def _move_selected_file(self, step: int) -> None:
+        row = self.preview_panel.selected_row()
+        neighbor = row + step
+        if row < 0 or not 0 <= neighbor < len(self.entries):
+            return
+
+        order = [source.path.name for source in self._ordered_files()]
+        first = order.index(self.entries[row].source.path.name)
+        second = order.index(self.entries[neighbor].source.path.name)
+        order[first], order[second] = order[second], order[first]
+        self._manual_order = order
+        self.preview_panel.use_manual_sort()
         self._refresh_preview()
 
     def _refresh_preview(self) -> None:
@@ -311,9 +385,15 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             )
             return
 
+        files = self._ordered_files()
+        extension = self.preview_panel.extension_filter.currentData()
+        if extension is not None:
+            files = tuple(source for source in files if source.path.suffix.lower() == extension)
+
         try:
             options = self.rule_panel.build_options()
-            self.entries = build_preview(self.contents, options)
+            visible_contents = replace(self.contents, files=files)
+            self.entries = build_preview(visible_contents, options, self._excluded_names)
         except ValueError as error:
             self.preview_panel.show_empty(
                 summary=str(error),
@@ -350,7 +430,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             self._load_folder()
         else:
             self.undo_button.setEnabled(True)
-            self._refresh_after_operation(f"已改名 {count} 个文件。")
+            self._refresh_after_operation(f"已改名 {count} 个文件。", self.last_rename)
         finally:
             self.busy = False
 
@@ -364,10 +444,10 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, "撤销失败", str(error))
             self._load_folder()
         else:
-            count = len(self.last_rename)
+            pairs = self.last_rename
             self.last_rename = None
             self.undo_button.setEnabled(False)
-            self._refresh_after_operation(f"已还原 {count} 个文件的名称。")
+            self._refresh_after_operation(f"已还原 {len(pairs)} 个文件的名称。", pairs, undo=True)
         finally:
             self.busy = False
 

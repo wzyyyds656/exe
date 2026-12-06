@@ -7,7 +7,9 @@ import re
 import stat
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 
@@ -15,7 +17,14 @@ FIND_REPLACE = "查找替换"
 PREFIX = "添加前缀"
 SUFFIX = "添加后缀"
 NUMBER = "按序号编号"
-MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER)
+FILE_DATE = "插入文件日期"
+MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE)
+
+EXTENSION_KEEP = "保持不变"
+EXTENSION_LOWER = "统一转小写"
+EXTENSION_UPPER = "统一转大写"
+EXTENSION_REPLACE = "替换为指定扩展名"
+EXTENSION_MODES = (EXTENSION_KEEP, EXTENSION_LOWER, EXTENSION_UPPER, EXTENSION_REPLACE)
 
 UNCHANGED = "不变"
 READY = "待改名"
@@ -26,6 +35,7 @@ _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
 _DEVICE_NAMES.update(f"{port}{digit}" for port in ("COM", "LPT") for digit in "123456789¹²³")
 _TEMPORARY_NAME = re.compile(r"\.renamer-[0-9a-f]{32}\.tmp", re.IGNORECASE)
+_NUMBER_PART = re.compile(r"([0-9]+)")
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,10 @@ class RenameOptions:
     separator: str = "_"
     keep_original: bool = True
     case_sensitive: bool = True
+    extension_mode: str = EXTENSION_KEEP
+    extension: str = ""
+    date_use_created: bool = False
+    date_as_suffix: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +91,7 @@ class PreviewEntry:
     source: SourceFile
     target_name: str
     status: str
+    checked: bool = True
 
 
 @dataclass(frozen=True)
@@ -99,12 +114,27 @@ def read_folder(folder: Path) -> FolderContents:
             info = path.lstat()
             if stat.S_ISREG(info.st_mode):
                 files.append(SourceFile(path, FileStamp.from_stat(info)))
-    files.sort(key=lambda source: (source.path.name.lower(), source.path.name))
-    return FolderContents(tuple(files), names)
+    return FolderContents(sort_files(files), names)
 
 
-def _target_stem(path: Path, index: int, options: RenameOptions) -> str:
-    stem = path.stem
+def _natural_name(source: SourceFile) -> tuple:
+    name = source.path.name
+    parts = _NUMBER_PART.split(name.casefold())
+    return tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), name
+
+
+def sort_files(
+    files: Collection[SourceFile], field: str = "name", descending: bool = False
+) -> tuple[SourceFile, ...]:
+    if field == "name":
+        return tuple(sorted(files, key=_natural_name, reverse=descending))
+    ordered = sorted(files, key=_natural_name)
+    ordered.sort(key=lambda source: getattr(source.stamp, field), reverse=descending)
+    return tuple(ordered)
+
+
+def _target_stem(source: SourceFile, index: int, options: RenameOptions) -> str:
+    stem = source.path.stem
     match options.mode:
         case "查找替换":
             if not options.find:
@@ -120,6 +150,11 @@ def _target_stem(path: Path, index: int, options: RenameOptions) -> str:
         case "按序号编号":
             number = str(options.start + index).zfill(options.width)
             return f"{number}{options.separator}{stem}" if options.keep_original else number
+        case "插入文件日期":
+            stamp = source.stamp
+            timestamp = stamp.created_ns if options.date_use_created else stamp.modified_ns
+            date = datetime.fromtimestamp(timestamp // 1_000_000_000).date().isoformat()
+            return f"{stem}_{date}" if options.date_as_suffix else f"{date}_{stem}"
         case _:
             raise ValueError(f"不支持的改名规则：{options.mode}")
 
@@ -136,14 +171,43 @@ def _valid_name(name: str) -> bool:
     )
 
 
-def build_preview(contents: FolderContents, options: RenameOptions) -> list[PreviewEntry]:
+def _replacement_extension(value: str) -> str:
+    extension = value.strip().removeprefix(".")
+    if not extension or extension.startswith(".") or not _valid_name(f"x.{extension}"):
+        raise ValueError("请输入有效的目标扩展名，例如 jpg 或 .jpg。")
+    return f".{extension}"
+
+
+def build_preview(
+    contents: FolderContents, options: RenameOptions, excluded: Collection[str] = ()
+) -> list[PreviewEntry]:
     """Check conflicts against the folder snapshot, including directories."""
     entries = []
     moving: Counter[str] = Counter()
     targets: Counter[str] = Counter()
-    for index, source in enumerate(contents.files):
-        stem = _target_stem(source.path, index, options)
-        name = stem + source.path.suffix
+    replacement = (
+        _replacement_extension(options.extension) if options.extension_mode == EXTENSION_REPLACE else ""
+    )
+    index = 0
+    for source in contents.files:
+        if source.path.name in excluded:
+            entries.append(PreviewEntry(source, source.path.name, UNCHANGED, checked=False))
+            continue
+
+        try:
+            stem = _target_stem(source, index, options)
+        except (OverflowError, OSError):
+            entries.append(PreviewEntry(source, "", INVALID))
+            continue
+        index += 1
+        suffix = source.path.suffix
+        if options.extension_mode == EXTENSION_LOWER:
+            suffix = suffix.lower()
+        elif options.extension_mode == EXTENSION_UPPER:
+            suffix = suffix.upper()
+        elif options.extension_mode == EXTENSION_REPLACE:
+            suffix = replacement
+        name = stem + suffix
         if name == source.path.name:
             status = UNCHANGED
         elif not stem or not _valid_name(name):

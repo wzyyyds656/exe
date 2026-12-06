@@ -5,17 +5,44 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from renamer import (
+    EXTENSION_MODES,
+    EXTENSION_REPLACE,
+    FILE_DATE,
     FIND_REPLACE,
     MODES,
     NUMBER,
     PREFIX,
-    READY,
     SUFFIX,
-    UNCHANGED,
-    PreviewEntry,
     RenameOptions,
 )
 from ui_theme import ThemePalette
+
+
+class ModernComboBox(QtWidgets.QComboBox):
+    """Draw the dropdown chevron over the themed combo box."""
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(
+            QtWidgets.QStyle.ComplexControl.CC_ComboBox,
+            option,
+            QtWidgets.QStyle.SubControl.SC_ComboBoxArrow,
+            self,
+        )
+        center = QtCore.QRectF(arrow).center()
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pen = QtGui.QPen(option.palette.color(QtGui.QPalette.ColorRole.ButtonText), 1.5)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        path = QtGui.QPainterPath()
+        path.moveTo(center.x() - 3.5, center.y() - 1.5)
+        path.lineTo(center.x(), center.y() + 2.0)
+        path.lineTo(center.x() + 3.5, center.y() - 1.5)
+        painter.drawPath(path)
 
 
 class ModernCheckBox(QtWidgets.QCheckBox):
@@ -194,8 +221,8 @@ class RulePanel(QtWidgets.QFrame):
 
     def _build_ui(self) -> None:
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 12, 18, 12)
+        layout.setSpacing(8)
 
         top_row = QtWidgets.QHBoxLayout()
         top_row.setSpacing(14)
@@ -231,6 +258,7 @@ class RulePanel(QtWidgets.QFrame):
         self.stack.addWidget(self._build_find_replace_page())
         self.stack.addWidget(self._build_affix_page())
         self.stack.addWidget(self._build_number_page())
+        self.stack.addWidget(self._build_date_page())
 
         controls_row = QtWidgets.QHBoxLayout()
         controls_row.setSpacing(14)
@@ -240,15 +268,37 @@ class RulePanel(QtWidgets.QFrame):
         controls_row.addWidget(self.stack, 1)
         layout.addLayout(controls_row)
 
-        hint_row = QtWidgets.QHBoxLayout()
-        hint_row.setSpacing(14)
-        hint_spacer = QtWidgets.QWidget()
-        hint_spacer.setFixedWidth(72)
-        hint_row.addWidget(hint_spacer)
+        layout.addLayout(self._build_extension_row())
+
+    def _build_extension_row(self) -> QtWidgets.QHBoxLayout:
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(14)
+        label = QtWidgets.QLabel("扩展名")
+        label.setObjectName("FieldLabel")
+        label.setFixedWidth(72)
+
+        self.extension_mode = ModernComboBox()
+        self.extension_mode.addItems(EXTENSION_MODES)
+        label.setBuddy(self.extension_mode)
+        self.extension_input = QtWidgets.QLineEdit()
+        self.extension_input.setAccessibleName("目标扩展名")
+        self.extension_input.setPlaceholderText("例如 .jpg")
+        self.extension_input.setFixedWidth(116)
+        self.extension_input.hide()
+        self.extension_input.textChanged.connect(self._emit_changed)
+        self.extension_mode.currentTextChanged.connect(self._on_extension_mode_changed)
+
         self.rule_hint = QtWidgets.QLabel()
         self.rule_hint.setObjectName("MutedText")
-        hint_row.addWidget(self.rule_hint, 1)
-        layout.addLayout(hint_row)
+        row.addWidget(label)
+        row.addWidget(self.extension_mode)
+        row.addWidget(self.extension_input)
+        row.addWidget(self.rule_hint, 1)
+        return row
+
+    def _on_extension_mode_changed(self, mode: str) -> None:
+        self.extension_input.setVisible(mode == EXTENSION_REPLACE)
+        self.changed.emit()
 
     def _build_find_replace_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
@@ -340,6 +390,36 @@ class RulePanel(QtWidgets.QFrame):
         row.addStretch(1)
         return page
 
+    def _build_date_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        source_label = QtWidgets.QLabel("日期来源")
+        source_label.setObjectName("FieldLabel")
+        self.date_source = ModernComboBox()
+        self.date_source.addItem("修改日期", False)
+        self.date_source.addItem("创建日期", True)
+        source_label.setBuddy(self.date_source)
+
+        position_label = QtWidgets.QLabel("插入位置")
+        position_label.setObjectName("FieldLabel")
+        self.date_position = ModernComboBox()
+        self.date_position.addItem("文件名前", False)
+        self.date_position.addItem("文件名后", True)
+        position_label.setBuddy(self.date_position)
+
+        self.date_source.currentIndexChanged.connect(self._emit_changed)
+        self.date_position.currentIndexChanged.connect(self._emit_changed)
+        row.addWidget(source_label)
+        row.addWidget(self.date_source)
+        row.addSpacing(8)
+        row.addWidget(position_label)
+        row.addWidget(self.date_position)
+        row.addStretch(1)
+        return page
+
     def set_theme(self, theme: ThemePalette) -> None:
         self._theme = theme
         self.case_sensitive_box.set_theme(theme)
@@ -353,17 +433,20 @@ class RulePanel(QtWidgets.QFrame):
         self._mode_buttons[mode].setChecked(True)
         if mode == FIND_REPLACE:
             self.stack.setCurrentIndex(0)
-            self.rule_hint.setText("查找和替换只处理扩展名前的文件名部分。")
+            self.rule_hint.setText("查找替换只处理文件名部分。")
         elif mode in (PREFIX, SUFFIX):
             self.affix_label.setText(mode)
             self.affix_input.setPlaceholderText(
                 "例如 2026_ 或 项目A-" if mode == PREFIX else "例如 _v2 或 _定稿"
             )
             self.stack.setCurrentIndex(1)
-            self.rule_hint.setText("规则作用于文件名部分，原扩展名保持不变。")
-        else:
+            self.rule_hint.setText("在文件名部分添加自定义文字。")
+        elif mode == NUMBER:
             self.stack.setCurrentIndex(2)
-            self.rule_hint.setText("按文件名排序编号，支持前置编号或仅保留序号。")
+            self.rule_hint.setText("按预览顺序为勾选的文件连续编号。")
+        else:
+            self.stack.setCurrentIndex(3)
+            self.rule_hint.setText("按本机时区插入日期，例如 2026-12-06。")
         if emit:
             self.changed.emit()
 
@@ -375,191 +458,18 @@ class RulePanel(QtWidgets.QFrame):
         return self._mode
 
     def build_options(self) -> RenameOptions:
-        if self._mode == FIND_REPLACE:
-            return RenameOptions(
-                mode=FIND_REPLACE,
-                find=self.find_input.text(),
-                replacement=self.replace_input.text(),
-                case_sensitive=self.case_sensitive_box.isChecked(),
-            )
-        if self._mode in (PREFIX, SUFFIX):
-            return RenameOptions(
-                mode=self._mode,
-                text=self.affix_input.text(),
-            )
         return RenameOptions(
-            mode=NUMBER,
+            mode=self._mode,
+            find=self.find_input.text(),
+            replacement=self.replace_input.text(),
+            text=self.affix_input.text(),
             start=self.start_input.value(),
             width=self.width_input.value(),
             separator=self.separator_input.text(),
             keep_original=self.keep_original_box.isChecked(),
+            case_sensitive=self.case_sensitive_box.isChecked(),
+            extension_mode=self.extension_mode.currentText(),
+            extension=self.extension_input.text(),
+            date_use_created=self.date_source.currentData(),
+            date_as_suffix=self.date_position.currentData(),
         )
-
-
-class PreviewPanel(QtWidgets.QFrame):
-    """Preview card with summary counts, empty-state guidance, and highlighted table."""
-
-    def __init__(self, theme: ThemePalette, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("Card")
-        self._theme = theme
-        self._last_entries: list[PreviewEntry] = []
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 16)
-        layout.setSpacing(10)
-
-        header = QtWidgets.QHBoxLayout()
-        header.setSpacing(10)
-        title = QtWidgets.QLabel("改名预览")
-        title.setObjectName("SectionTitle")
-        self.summary_label = QtWidgets.QLabel("尚未选择文件夹")
-        self.summary_label.setObjectName("SummaryBadge")
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.summary_label)
-        layout.addLayout(header)
-
-        self.preview_frame = QtWidgets.QFrame()
-        self.preview_frame.setObjectName("PreviewFrame")
-        frame_layout = QtWidgets.QVBoxLayout(self.preview_frame)
-        frame_layout.setContentsMargins(1, 1, 1, 1)
-        frame_layout.setSpacing(0)
-
-        self.stack = QtWidgets.QStackedWidget()
-        self.stack.addWidget(self._build_empty_state())
-        self.stack.addWidget(self._build_table())
-        frame_layout.addWidget(self.stack)
-
-        layout.addWidget(self.preview_frame, 1)
-
-    def _build_empty_state(self) -> QtWidgets.QWidget:
-        empty = QtWidgets.QWidget()
-        box = QtWidgets.QVBoxLayout(empty)
-        box.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        box.setSpacing(6)
-
-        self.empty_title = QtWidgets.QLabel("将文件夹拖入此处，或点击上方“选择文件夹”")
-        self.empty_title.setObjectName("EmptyStateTitle")
-        self.empty_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-        self.empty_hint = QtWidgets.QLabel("加载后将实时显示原文件名、新文件名及冲突检查结果")
-        self.empty_hint.setObjectName("EmptyStateHint")
-        self.empty_hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-        box.addWidget(self.empty_title)
-        box.addWidget(self.empty_hint)
-        return empty
-
-    def _build_table(self) -> QtWidgets.QTableWidget:
-        self.table = QtWidgets.QTableWidget(0, 3)
-        self.table.setObjectName("PreviewTable")
-        self.table.setHorizontalHeaderLabels(["原文件名", "新文件名预览", "状态"])
-        self.table.setAlternatingRowColors(True)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setShowGrid(False)
-        self.table.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(36)
-
-        header = self.table.horizontalHeader()
-        header.setHighlightSections(False)
-        header.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(2, 118)
-        self.table.horizontalHeaderItem(2).setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        return self.table
-
-    def set_drag_active(self, active: bool) -> None:
-        self.preview_frame.setProperty("dragActive", active)
-        self.preview_frame.style().unpolish(self.preview_frame)
-        self.preview_frame.style().polish(self.preview_frame)
-
-    def set_theme(self, theme: ThemePalette) -> None:
-        self._theme = theme
-        if self._last_entries:
-            self.show_entries(self._last_entries)
-
-    def _set_summary(self, text: str, state: str = "neutral") -> None:
-        self.summary_label.setText(text)
-        self.summary_label.setProperty("state", state)
-        self.summary_label.style().unpolish(self.summary_label)
-        self.summary_label.style().polish(self.summary_label)
-
-    def show_empty(self, summary: str, title: str, hint: str, state: str = "neutral") -> None:
-        self._last_entries = []
-        self.table.setRowCount(0)
-        self.empty_title.setText(title)
-        self.empty_hint.setText(hint)
-        self._set_summary(summary, state)
-        self.stack.setCurrentIndex(0)
-
-    def show_entries(self, entries: list[PreviewEntry]) -> tuple[int, int]:
-        self._last_entries = list(entries)
-        self.table.setUpdatesEnabled(False)
-        try:
-            self.table.setRowCount(len(entries))
-            ready_count = 0
-            issue_count = 0
-            ready_fg = QtGui.QColor(self._theme.status_ready_fg)
-            ready_bg = QtGui.QColor(self._theme.status_ready_bg)
-            problem_fg = QtGui.QColor(self._theme.status_problem_fg)
-            problem_bg = QtGui.QColor(self._theme.status_problem_bg)
-            same_fg = QtGui.QColor(self._theme.status_same_fg)
-            primary_fg = QtGui.QColor(self._theme.text_primary)
-
-            bold_font = self.table.font()
-            bold_font.setWeight(QtGui.QFont.Weight.DemiBold)
-
-            for row_index, entry in enumerate(entries):
-                old_item = QtWidgets.QTableWidgetItem(entry.source.path.name)
-                new_item = QtWidgets.QTableWidgetItem(entry.target_name or "（空）")
-                status_item = QtWidgets.QTableWidgetItem(entry.status)
-                status_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-                if entry.status == READY:
-                    ready_count += 1
-                    old_item.setForeground(primary_fg)
-                    new_item.setForeground(ready_fg)
-                    new_item.setFont(bold_font)
-                    status_item.setForeground(ready_fg)
-                    status_item.setBackground(ready_bg)
-                    status_item.setFont(bold_font)
-                elif entry.status == UNCHANGED:
-                    old_item.setForeground(primary_fg)
-                    new_item.setForeground(same_fg)
-                    status_item.setForeground(same_fg)
-                else:
-                    issue_count += 1
-                    old_item.setForeground(problem_fg)
-                    new_item.setForeground(problem_fg)
-                    new_item.setFont(bold_font)
-                    status_item.setForeground(problem_fg)
-                    status_item.setBackground(problem_bg)
-                    status_item.setFont(bold_font)
-
-                self.table.setItem(row_index, 0, old_item)
-                self.table.setItem(row_index, 1, new_item)
-                self.table.setItem(row_index, 2, status_item)
-        finally:
-            self.table.setUpdatesEnabled(True)
-
-        if issue_count:
-            summary = f"共 {len(entries)} 个文件 · 预计修改 {ready_count} 个 · 异常 {issue_count} 个"
-            state = "problem"
-        elif ready_count:
-            summary = f"共 {len(entries)} 个文件 · 预计修改 {ready_count} 个"
-            state = "ready"
-        else:
-            summary = f"共 {len(entries)} 个文件 · 预计修改 0 个"
-            state = "neutral"
-
-        self._set_summary(summary, state)
-        self.stack.setCurrentIndex(1)
-        return ready_count, issue_count
