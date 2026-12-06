@@ -292,6 +292,14 @@ QLabel#AiSettingsFeedback[error="true"] {{
     color: {theme.status_problem_fg};
 }}
 
+QLabel#AiErrorSummary {{
+    background-color: {theme.status_problem_bg};
+    color: {theme.status_problem_fg};
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 9pt;
+}}
+
 QLabel#SummaryBadge {{
     color: {theme.text_secondary};
     font-size: 9pt;
@@ -449,6 +457,7 @@ QPushButton[segment="true"] {{
     border: 1px solid transparent;
     border-radius: 7px;
     padding: 6px 10px;
+    min-height: 16px;
     font-size: 9.5pt;
     font-weight: 600;
 }}

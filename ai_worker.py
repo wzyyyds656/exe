@@ -95,7 +95,10 @@ class AiNamingWorker(QtCore.QObject):
             result = AiResult(source, error=error)
         else:
             try:
-                result = AiResult(source, stem=parse_response(self._settings.provider, data, source.path.suffix))
+                stem = parse_response(
+                    self._settings.provider, data, source.path.suffix, api_key=self._settings.api_key,
+                )
+                result = AiResult(source, stem=stem)
             except AiNamingError as failure:
                 result = AiResult(source, error=str(failure))
         self._advance(result)

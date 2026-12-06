@@ -1,6 +1,8 @@
 """Shared naming prompts and chat payloads for OpenAI-compatible and Ollama APIs."""
 
 import json
+import re
+import unicodedata
 from datetime import datetime
 
 from ai_config import OLLAMA_NATIVE, STYLE_CHINESE, STYLE_CUSTOM, STYLE_DATE, STYLE_KEYWORDS, AiSettings
@@ -8,6 +10,8 @@ from renamer import SourceFile, sanitize_ai_stem
 
 
 _NAME_FORMAT = "只输出一行适合作为 Windows 文件主名称的名字，不要输出扩展名、引号、代码块、路径或解释。"
+_MAX_ERROR_CHARS = 200
+_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*|\bsk-[A-Za-z0-9_-]{8,}")
 
 
 class AiNamingError(RuntimeError):
@@ -51,7 +55,31 @@ def text_request_body(settings: AiSettings, instruction: str, text: str) -> byte
     ])
 
 
-def parse_response(provider: str, data: bytes, source_suffix: str = "") -> str:
+def server_error_summary(payload: object, api_key: str) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if isinstance(error, dict):
+        error = error.get("message")
+    message = next(
+        (value for value in (error, payload.get("message"), payload.get("detail"))
+         if isinstance(value, str) and value.strip()),
+        "",
+    )
+    if api_key:
+        message = message.replace(api_key, "[已隐藏]")
+    message = _CREDENTIAL.sub("[已隐藏]", message)
+    message = "".join(
+        char for char in message if char.isspace() or unicodedata.category(char) not in {"Cc", "Cf", "Cs"}
+    )
+    message = " ".join(message.split())
+    if len(message) > _MAX_ERROR_CHARS:
+        return message[:_MAX_ERROR_CHARS - 1].rstrip() + "…"
+    return message
+
+
+def parse_response(provider: str, data: bytes, source_suffix: str = "", *, api_key: str = "") -> str:
+    payload = None
     try:
         payload = json.loads(data)
         message = payload["message"] if provider == OLLAMA_NATIVE else payload["choices"][0]["message"]
@@ -64,7 +92,9 @@ def parse_response(provider: str, data: bytes, source_suffix: str = "") -> str:
         if not isinstance(content, str):
             raise TypeError
     except (ValueError, KeyError, TypeError, IndexError, RecursionError):
-        raise AiNamingError("接口未返回可用的文本建议，请检查接口类型和模型。") from None
+        summary = server_error_summary(payload, api_key)
+        message = f"服务端返回：{summary}" if summary else "接口未返回可用的文本建议，请检查接口类型和模型。"
+        raise AiNamingError(message) from None
     stem = sanitize_ai_stem(content, source_suffix)
     if not stem:
         raise AiNamingError("模型没有返回有效的文件名。")

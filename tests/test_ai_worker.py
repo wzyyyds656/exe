@@ -118,7 +118,7 @@ class AiWorkerTests(unittest.TestCase):
     def test_ollama_recovers_from_a_request_failure_and_continues(self):
         def respond(index):
             if index == 1:
-                return 429, {"error": "details must stay out of the preview"}, {}
+                return 429, {"error": "服务并发上限已达到"}, {}
             return 200, {"message": {"content": "港口夜景.png"}}, {}
 
         endpoint = FixtureEndpoint(respond)
@@ -129,7 +129,7 @@ class AiWorkerTests(unittest.TestCase):
         self.assertEqual(self.done, [(False, 1, 1, 0)])
         self.assertEqual(self.session.suggestions, {self.sources[1]: "港口夜景"})
         self.assertIn("请求受限", self.session.errors[self.sources[0]])
-        self.assertNotIn("details", self.session.errors[self.sources[0]])
+        self.assertIn("服务并发上限已达到", self.session.errors[self.sources[0]])
         self.assertEqual([path for path, _ in endpoint.requests], ["/api/chat"] * 2)
         body = endpoint.requests[1][1]
         self.assertTrue(body["messages"][0]["images"][0])
@@ -142,3 +142,16 @@ class AiWorkerTests(unittest.TestCase):
         self.assertEqual(self.done, [(False, 0, 1, 0)])
         self.assertIn("重定向", self.session.errors[self.sources[0]])
         self.assertEqual(len(endpoint.requests), 1)
+
+    def test_openai_http_error_includes_redacted_service_message(self):
+        endpoint = FixtureEndpoint(
+            lambda _: (400, {"error": {"message": "Model only accepts text, key fixture-key"}}, {}),
+        )
+        self.addCleanup(endpoint.close)
+        settings = AiSettings(base_url=endpoint.base_url, model="mock", api_key="fixture-key")
+        self.session.start(settings, self.sources[:1])
+        self.assertTrue(spin_until(lambda: bool(self.done)))
+        message = self.session.errors[self.sources[0]]
+        self.assertIn("HTTP 400", message)
+        self.assertIn("Model only accepts text", message)
+        self.assertNotIn("fixture-key", message)

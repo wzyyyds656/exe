@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from html import escape
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from renamer import READY, UNCHANGED, PreviewEntry
@@ -317,7 +319,7 @@ class PreviewPanel(QtWidgets.QFrame):
         status_item = QtWidgets.QTableWidgetItem(status)
         status_item.setFlags(self._name_flags())
         status_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        status_item.setToolTip(entry.detail or entry.skipped)
+        status_item.setToolTip(f"<qt>{escape(entry.detail)}</qt>" if entry.detail else entry.skipped)
 
         if entry.status == UNCHANGED:
             foreground = self._theme.status_same_fg

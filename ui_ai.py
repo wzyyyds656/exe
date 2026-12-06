@@ -82,6 +82,7 @@ class AiSettingsDialog(QtWidgets.QDialog):
 
         self.feedback = QtWidgets.QLabel()
         self.feedback.setObjectName("AiSettingsFeedback")
+        self.feedback.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.feedback.setWordWrap(True)
         self._show_feedback(load_error, error=bool(load_error))
         layout.addWidget(self.feedback)

@@ -1,6 +1,9 @@
 """Bounded Qt HTTP requests shared by AI naming and connection checks."""
 
+import json
 from PySide6 import QtCore, QtNetwork
+
+from ai_protocol import server_error_summary
 
 
 _MAX_RESPONSE_BYTES = 1_048_576
@@ -30,6 +33,7 @@ class AiHttpClient(QtCore.QObject):
         self._data = bytearray()
         self._error = ""
         self._image_input = image_input
+        self._api_key = api_key
         if body is None:
             reply = self._manager.get(request)
         else:
@@ -68,13 +72,27 @@ class AiHttpClient(QtCore.QObject):
         if not self._error:
             if isinstance(status, int) and not 200 <= status < 300:
                 listing_models = reply.operation() == QtNetwork.QNetworkAccessManager.Operation.GetOperation
-                self._error = _http_error(status, listing_models, self._image_input)
+                message = _http_error(status, listing_models, self._image_input)
+                if 400 <= status < 600 and self._collect(reply):
+                    summary = _http_error_summary(self._data, self._api_key)
+                    if summary:
+                        message += f" 服务端返回：{summary}"
+                self._error = self._error or message
             elif reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
                 self._error = "无法连接接口，请检查服务地址、网络或 TLS 配置。"
             else:
                 self._collect(reply)
+        self._api_key = ""
         reply.deleteLater()
         self.completed.emit(bytes(self._data), self._error)
+
+
+def _http_error_summary(data: bytearray, api_key: str) -> str:
+    try:
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        return ""
+    return server_error_summary(payload, api_key)
 
 
 def _http_error(status: int, listing_models: bool, image_input: bool) -> str:

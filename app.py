@@ -37,6 +37,11 @@ from ui_theme import APP_VERSION, build_stylesheet, get_theme
 from ui_widgets import RulePanel
 
 
+def _app_icon() -> QtGui.QIcon:
+    resource_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return QtGui.QIcon(str(resource_dir / "app.ico"))
+
+
 def _enable_windows_high_dpi() -> None:
     if os.name != "nt":
         return
@@ -71,6 +76,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("文件批量重命名")
+        self.setWindowIcon(_app_icon())
         self.resize(1040, 720)
         self.setMinimumSize(820, 660)
         self.setAcceptDrops(True)
@@ -142,8 +148,16 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.preview_panel.check_all.connect(self._check_visible_files)
         self.preview_panel.move_requested.connect(self._move_selected_file)
         self.preview_panel.name_edited.connect(self._edit_name)
+        self.preview_panel.table.itemSelectionChanged.connect(self._update_ai_error)
         body_layout.addWidget(self.preview_panel, 1)
 
+        self.ai_error_label = QtWidgets.QLabel()
+        self.ai_error_label.setObjectName("AiErrorSummary")
+        self.ai_error_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.ai_error_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ai_error_label.setWordWrap(True)
+        self.ai_error_label.hide()
+        body_layout.addWidget(self.ai_error_label)
         body_layout.addLayout(self._build_bottom_bar())
         root_layout.addWidget(body, 1)
 
@@ -456,6 +470,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
         self.rule_panel.ai_generate_button.setEnabled(False)
 
         if self.contents is None:
+            self.ai_error_label.hide()
             if self.folder_input.text().strip():
                 self.preview_panel.show_empty(
                     summary="目录不可用",
@@ -472,6 +487,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
             return
 
         if not self.contents.files:
+            self.ai_error_label.hide()
             self.preview_panel.show_empty(
                 summary="共 0 个文件 · 预计修改 0 个",
                 title="该文件夹中没有可改名的普通文件",
@@ -489,6 +505,7 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
                 ai_suggested_stems=self.ai_session.suggestions, manual_names=self._manual_names,
             )
         except ValueError as error:
+            self.ai_error_label.hide()
             self.preview_panel.show_empty(
                 summary=str(error),
                 title="改名参数需要调整",
@@ -509,8 +526,22 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
                     if entry.checked and entry.source not in self._manual_names else entry for entry in self.entries
                 ]
         ready_count, issue_count = self.preview_panel.show_entries(self.entries)
+        self._update_ai_error()
         if ready_count and not issue_count and not running:
             self.apply_button.setEnabled(True)
+
+    def _update_ai_error(self) -> None:
+        row = self.preview_panel.selected_row()
+        entry = self.entries[row] if 0 <= row < len(self.entries) else None
+        if entry is None or not entry.detail:
+            entry = next((entry for entry in self.entries if entry.detail), None)
+        if entry is None:
+            self.ai_error_label.hide()
+            return
+        message = f"AI 生成失败 · {entry.source.path.name}\n{entry.detail}"
+        if self.ai_error_label.text() != message:
+            self.ai_error_label.setText(message)
+        self.ai_error_label.show()
 
     def _edit_ai_settings(self) -> None:
         if self.busy:
@@ -646,10 +677,13 @@ class FileRenamerWindow(QtWidgets.QMainWindow):
 
 def create_application(argv: list[str] | None = None) -> QtWidgets.QApplication:
     _enable_windows_high_dpi()
+    if os.name == "nt":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p("FileRenamer.Desktop"))
     QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QtWidgets.QApplication(argv if argv is not None else sys.argv)
+    app.setWindowIcon(_app_icon())
     app.setStyle("Fusion")
     font = QtGui.QFont("Microsoft YaHei UI", 10)
     font.setHintingPreference(QtGui.QFont.HintingPreference.PreferFullHinting)

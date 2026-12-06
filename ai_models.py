@@ -97,7 +97,7 @@ class AiSettingsWorker(QtCore.QObject):
 
     def _parse(self, data: bytes) -> None:
         if not self._list_models:
-            parse_response(self._settings.provider, data)
+            parse_response(self._settings.provider, data, api_key=self._settings.api_key)
             tested = "样例图片识别" if self._check == "image" else "样例文本"
             self.result.emit(None, f"连接成功，当前模型已通过{tested}测试。", False)
             return

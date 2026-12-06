@@ -10,7 +10,7 @@ from pathlib import Path
 from PySide6 import QtGui
 
 from ai_config import OLLAMA_NATIVE, OPENAI_COMPATIBLE, STYLE_CUSTOM, STYLE_DATE, AiConfigStore, AiSettings
-from ai_protocol import AiNamingError, parse_response
+from ai_protocol import AiNamingError, parse_response, server_error_summary
 from ai_vision import build_request_body, prepare_image
 from renamer import AI_NAME, CONFLICT, EXTENSION_REPLACE, READY, UNCHANGED, RenameOptions, build_preview, read_folder
 
@@ -117,6 +117,27 @@ class AiTests(unittest.TestCase):
         for body in malformed:
             with self.subTest(body=body), self.assertRaises(AiNamingError):
                 parse_response(OLLAMA_NATIVE, body)
+
+    def test_server_error_summary_handles_nested_errors_redacts_and_truncates(self):
+        long_detail = "很长" * 150
+        summary = server_error_summary(
+            {"error": {"message": f"缺少权限\n\t账号 fixture-key，Bearer private-token，sk-unrelated-key。{long_detail}"}},
+            "fixture-key",
+        )
+        self.assertIn("缺少权限 账号 [已隐藏]", summary)
+        self.assertNotIn("private-token", summary)
+        self.assertNotIn("sk-unrelated-key", summary)
+        self.assertNotIn("\n", summary)
+        self.assertTrue(summary.endswith("…"))
+        self.assertLessEqual(len(summary), 200)
+        self.assertEqual(server_error_summary({"error": ""}, ""), "")
+
+    def test_structured_error_inside_successful_http_response_is_reported(self):
+        body = b'{"error":{"message":"No such model at key fixture-key"}}'
+        with self.assertRaises(AiNamingError) as error:
+            parse_response(OPENAI_COMPATIBLE, body, api_key="fixture-key")
+        self.assertIn("No such model", str(error.exception))
+        self.assertNotIn("fixture-key", str(error.exception))
 
     def test_ai_preview_checks_final_names_and_excludes_missing_or_unsupported_rows(self):
         for name in ("1.jpg", "2.PNG", "3.webp", "new.jpg", "notes.bin"):

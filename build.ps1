@@ -46,8 +46,9 @@ try {
         'tkinter'
     )
     $excludeArgs = foreach ($mod in $excludeModules) { '--exclude-module', $mod }
+    $appIcon = Join-Path $PSScriptRoot 'app.ico'
 
-    python -m PyInstaller --clean --noconfirm --onefile --windowed --name FileRenamer --specpath build --distpath $DistPath @excludeArgs app.py
+    python -m PyInstaller --clean --noconfirm --onefile --windowed --name FileRenamer --specpath build --distpath $DistPath --icon $appIcon --add-data "$appIcon;." @excludeArgs app.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller could not build FileRenamer.exe.' }
     Write-Host "Built $(Join-Path $DistPath 'FileRenamer.exe')"
 }
