@@ -41,7 +41,6 @@ try {
         'PySide6.QtTest',
         'PySide6.QtDesigner',
         'PySide6.QtHelp',
-        'PySide6.QtSvg',
         'PySide6.QtSvgWidgets',
         'tkinter'
     )

@@ -1,4 +1,4 @@
-"""Local JSON presets for rename rules and extension options."""
+"""Local JSON presets for rename rules, extension options and AI naming styles."""
 
 from __future__ import annotations
 

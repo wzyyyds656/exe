@@ -9,15 +9,18 @@ from PySide6 import QtCore, QtWidgets
 from presets import PresetStore
 from renamer import RenameOptions
 from ui_controls import ModernComboBox
+from ui_dialogs import PresetNameDialog, ThemedDialog, show_message
+from ui_theme import ThemePalette
 
 
 class PresetBar(QtWidgets.QWidget):
     picked = QtCore.Signal(object)
 
-    def __init__(self, store: PresetStore, current_options: Callable[[], RenameOptions]) -> None:
+    def __init__(self, store: PresetStore, current_options: Callable[[], RenameOptions], theme: ThemePalette) -> None:
         super().__init__()
         self._store = store
         self._current_options = current_options
+        self.set_theme(theme)
         self._presets: dict[str, RenameOptions] = {}
         self._build_ui()
         try:
@@ -27,23 +30,22 @@ class PresetBar(QtWidgets.QWidget):
             self.combo.setToolTip(str(error))
 
     def _build_ui(self) -> None:
-        row = QtWidgets.QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(4)
         label = QtWidgets.QLabel("常用预设")
         label.setObjectName("FieldLabel")
-        label.setFixedWidth(76)
         self.combo = ModernComboBox()
-        self.combo.setFixedWidth(220)
+        self.combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(8)
         self.combo.addItem("选择预设")
-        self.combo.setToolTip("选择后立即套用到改名规则和扩展名选项")
         label.setBuddy(self.combo)
         self.combo.activated.connect(self._pick)
         self.combo.currentIndexChanged.connect(self._update_actions)
 
-        self.save_button = QtWidgets.QPushButton("保存当前规则")
+        self.save_button = QtWidgets.QPushButton("保存规则")
         self.save_button.clicked.connect(self._save)
-        self.delete_button = QtWidgets.QPushButton("删除选中预设")
+        self.delete_button = QtWidgets.QPushButton("删除预设")
         self.delete_button.clicked.connect(self._delete)
         self.delete_button.setEnabled(False)
         for button in (self.save_button, self.delete_button):
@@ -51,11 +53,13 @@ class PresetBar(QtWidgets.QWidget):
             button.setProperty("compact", True)
             button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
-        row.addWidget(label)
-        row.addWidget(self.combo)
-        row.addWidget(self.save_button)
-        row.addWidget(self.delete_button)
-        row.addStretch(1)
+        layout.addWidget(label)
+        layout.addWidget(self.combo)
+        actions = QtWidgets.QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(self.save_button, 1)
+        actions.addWidget(self.delete_button, 1)
+        layout.addLayout(actions)
 
     def _set_presets(self, presets: dict[str, RenameOptions], selected: str | None = None) -> None:
         self._presets = presets
@@ -65,11 +69,14 @@ class PresetBar(QtWidgets.QWidget):
             for name in sorted(presets, key=str.casefold):
                 self.combo.addItem(name, name)
             self.combo.setCurrentIndex(max(0, self.combo.findData(selected)))
-        self.combo.setToolTip("选择后立即套用到改名规则和扩展名选项")
+        self.combo.setToolTip("套用改名规则、扩展名选项及 AI 命名风格")
         self._update_actions()
 
     def _update_actions(self) -> None:
         self.delete_button.setEnabled(self.combo.currentData() is not None)
+
+    def set_theme(self, theme: ThemePalette) -> None:
+        self._theme = theme
 
     def _pick(self, index: int) -> None:
         name = self.combo.itemData(index)
@@ -77,24 +84,25 @@ class PresetBar(QtWidgets.QWidget):
             self.picked.emit(self._presets[name])
 
     def _save(self) -> None:
-        name, accepted = QtWidgets.QInputDialog.getText(self, "保存预设", "预设名称")
-        if not accepted:
-            return
-        name = name.strip()
+        dialog = PresetNameDialog(self.window(), self._theme)
+        try:
+            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                return
+            name = dialog.name_edit.text().strip()
+        finally:
+            dialog.deleteLater()
         options = self._current_options()
         try:
             try:
                 presets = self._store.save(name, options)
             except FileExistsError:
-                answer = QtWidgets.QMessageBox.question(
-                    self, "替换预设", f"已存在同名预设“{name}”，是否替换？",
-                    defaultButton=QtWidgets.QMessageBox.StandardButton.No,
-                )
-                if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                if not self._confirm_change(
+                    "替换预设", f"已存在同名预设“{name}”。替换后将使用当前设置。", "确认替换", "replace",
+                ):
                     return
                 presets = self._store.save(name, options, overwrite=True)
         except (OSError, ValueError) as error:
-            QtWidgets.QMessageBox.warning(self, "保存预设失败", str(error))
+            show_message(self.window(), self._theme, "保存预设失败", str(error))
             return
         self._set_presets(presets, name)
 
@@ -102,15 +110,23 @@ class PresetBar(QtWidgets.QWidget):
         name = self.combo.currentData()
         if name is None:
             return
-        answer = QtWidgets.QMessageBox.question(
-            self, "删除预设", f"是否删除预设“{name}”？",
-            defaultButton=QtWidgets.QMessageBox.StandardButton.No,
-        )
-        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+        if not self._confirm_change(
+            "删除预设", f"删除预设“{name}”后无法恢复。", "确认删除", "trash",
+        ):
             return
         try:
             presets = self._store.delete(name)
         except (OSError, ValueError) as error:
-            QtWidgets.QMessageBox.warning(self, "删除预设失败", str(error))
+            show_message(self.window(), self._theme, "删除预设失败", str(error))
             return
         self._set_presets(presets)
+
+    def _confirm_change(self, title: str, message: str, button_text: str, icon: str) -> bool:
+        dialog = ThemedDialog(
+            self.window(), self._theme, title, message, icon=icon,
+            confirm_text=button_text, cancellable=True, caution=True,
+        )
+        try:
+            return dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        finally:
+            dialog.deleteLater()

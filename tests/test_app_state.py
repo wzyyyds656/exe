@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,44 @@ from presets import PresetStore
 
 
 class AppStateAndTemplatesTests(unittest.TestCase):
+    def test_recent_folders_are_deduplicated_bounded_and_reordered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = AppStateStore(root / "app_state.json")
+            folders = [root / f"folder {i}" for i in range(10)]
+            for folder in folders:
+                folder.mkdir()
+                store.save_last_folder(folder)
+            self.assertEqual(store.load_recent_folders(), [str(folder) for folder in folders[:1:-1]])
+
+            store.save_last_folder(folders[9] / ".." / folders[4].name)
+            expected = [str(folders[i]) for i in (4, 9, 8, 7, 6, 5, 3, 2)]
+            self.assertEqual(store.load_recent_folders(), expected)
+            payload = json.loads(store.path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["version"], 1)
+            self.assertEqual(payload["recent_folders"], expected)
+
+            folders[8].rmdir()
+            store.save_last_folder(folders[4])
+            self.assertEqual(store.load_recent_folders(), [value for value in expected if value != str(folders[8])])
+
+    def test_recent_history_loads_legacy_state_and_skips_invalid_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "legacy"
+            folder.mkdir()
+            store = AppStateStore(root / "app_state.json")
+            legacy = {"version": 1, "last_folder": str(folder)}
+            store.path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(store.load_last_folder(), str(folder))
+            self.assertEqual(store.load_recent_folders(), [str(folder)])
+
+            file = root / "a.txt"
+            file.touch()
+            state = {**legacy, "recent_folders": [False, None, str(file), str(root / "missing"), str(folder)]}
+            store.path.write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(store.load_recent_folders(), [str(folder)])
+
     def test_deepseek_template_is_configured_as_openai_compatible(self) -> None:
         self.assertIn("DeepSeek", SERVICE_TEMPLATES)
         provider, base_url = SERVICE_TEMPLATES["DeepSeek"]

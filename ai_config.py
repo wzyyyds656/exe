@@ -34,10 +34,18 @@ STYLE_CHINESE = "chinese"
 STYLE_DATE = "date"
 STYLE_KEYWORDS = "keywords"
 STYLE_CUSTOM = "custom"
+STYLE_PHOTO_ARCHIVE = "photo_archive"
+STYLE_EXPENSE = "expense"
+STYLE_OFFICE_DOCUMENT = "office_document"
+STYLE_ASSET_TAGS = "asset_tags"
 NAMING_STYLES = {
     STYLE_CHINESE: "简洁中文描述",
     STYLE_DATE: "日期_内容摘要",
     STYLE_KEYWORDS: "英文关键词",
+    STYLE_PHOTO_ARCHIVE: "照片 / 截图归档",
+    STYLE_EXPENSE: "发票 / 报销单",
+    STYLE_OFFICE_DOCUMENT: "办公 / 学习文档",
+    STYLE_ASSET_TAGS: "素材库标签",
     STYLE_CUSTOM: "自定义要求",
 }
 

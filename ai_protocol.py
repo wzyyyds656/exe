@@ -5,13 +5,43 @@ import re
 import unicodedata
 from datetime import datetime
 
-from ai_config import OLLAMA_NATIVE, STYLE_CHINESE, STYLE_CUSTOM, STYLE_DATE, STYLE_KEYWORDS, AiSettings
+from ai_config import (
+    OLLAMA_NATIVE,
+    STYLE_ASSET_TAGS,
+    STYLE_CHINESE,
+    STYLE_CUSTOM,
+    STYLE_DATE,
+    STYLE_EXPENSE,
+    STYLE_KEYWORDS,
+    STYLE_OFFICE_DOCUMENT,
+    STYLE_PHOTO_ARCHIVE,
+    AiSettings,
+)
 from renamer import SourceFile, sanitize_ai_stem
 
 
 _NAME_FORMAT = "只输出一行适合作为 Windows 文件主名称的名字，不要输出扩展名、引号、代码块、路径或解释。"
 _MAX_ERROR_CHARS = 200
 _CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*|\bsk-[A-Za-z0-9_-]{8,}")
+_SCENE_INSTRUCTIONS = {
+    STYLE_PHOTO_ARCHIVE: (
+        "使用“日期_主体_场景氛围”格式，主体和氛围用简洁中文描述。"
+        "仅在内容能确认日期时使用 YYYY-MM-DD，缺少可靠日期时省略日期。"
+    ),
+    STYLE_EXPENSE: (
+        "使用“日期_开票方_金额_类目”格式。日期用单据上的开票或报销日期（YYYY-MM-DD），"
+        "开票方用简短名称，金额取总额，去掉千分位并在必要时注明币种。"
+        "类目用简洁中文，缺失字段省略，不猜测，也不写票号、税号或个人证件号。"
+    ),
+    STYLE_OFFICE_DOCUMENT: (
+        "使用“年份_主题_文档类型”格式，年份取文档中明确的四位年份，无法确认时省略。"
+        "主题用简洁中文概括，文档类型用报告、会议纪要、讲义或笔记等短词。"
+    ),
+    STYLE_ASSET_TAGS: (
+        "使用“主体_色调_构图关键词”格式，以简短中文词组描述可见特征。"
+        "构图词可用特写、俯拍、对称等，缺少依据的标签省略。"
+    ),
+}
 
 
 class AiNamingError(RuntimeError):
@@ -40,6 +70,8 @@ def _naming_instruction(settings: AiSettings, source: SourceFile) -> str:
         return "用 2 至 5 个简短的英文关键词描述主要内容，以连字符分隔。"
     if settings.style == STYLE_CHINESE:
         return "用简洁中文描述主要内容，优先保留最能区分此文件的信息。"
+    if settings.style in _SCENE_INSTRUCTIONS:
+        return _SCENE_INSTRUCTIONS[settings.style]
     raise AiNamingError("无法识别命名风格。")
 
 

@@ -121,6 +121,36 @@ class PreviewTests(FolderTest):
                     r.apply_preview([entry])
 
 
+class AiExtensionTests(FolderTest):
+    def test_extension_rules_apply_to_checked_files_without_suggestions(self):
+        for name in ("photo.JpG", "archive.Bin", "README"):
+            self.write(name)
+        contents = r.read_folder(self.folder)
+        for mode, extension, names in (
+            (r.EXTENSION_KEEP, "", ("archive.Bin", "photo.JpG", "README")),
+            (r.EXTENSION_LOWER, "", ("archive.bin", "photo.jpg", "README")),
+            (r.EXTENSION_UPPER, "", ("archive.BIN", "photo.JPG", "README")),
+            (r.EXTENSION_REPLACE, ".png", ("archive.png", "photo.png", "README.png")),
+        ):
+            with self.subTest(mode=mode):
+                options = r.RenameOptions(r.AI_NAME, extension_mode=mode, extension=extension)
+                entries = r.build_preview(contents, options)
+                self.assertEqual(tuple(entry.target_name for entry in entries), names)
+                self.assertEqual(
+                    [entry.status for entry in entries],
+                    [r.UNCHANGED if entry.source.path.name == name else r.READY
+                     for entry, name in zip(entries, names, strict=True)],
+                )
+
+    def test_extension_only_changes_still_detect_conflicts(self):
+        self.write("photo.JPG")
+        self.write("photo.bin")
+        contents = r.read_folder(self.folder)
+        options = r.RenameOptions(r.AI_NAME, extension_mode=r.EXTENSION_REPLACE, extension="png")
+        entries = r.build_preview(contents, options)
+        self.assertEqual([(entry.target_name, entry.status) for entry in entries], [("photo.png", r.CONFLICT)] * 2)
+
+
 class ManualPreviewTests(FolderTest):
     def test_editing_checks_duplicates_and_hidden_occupied_names(self):
         self.write("a.jpg")

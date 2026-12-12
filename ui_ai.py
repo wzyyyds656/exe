@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6 import QtCore, QtWidgets
 
-from ai_config import DEFAULT_URLS, NAMING_STYLES, OLLAMA_NATIVE, OPENAI_COMPATIBLE, SERVICE_TEMPLATES, STYLE_CUSTOM
-from ai_config import AiConfigStore, AiSettings
+from ai_config import DEFAULT_URLS, OLLAMA_NATIVE, OPENAI_COMPATIBLE, SERVICE_TEMPLATES, AiConfigStore, AiSettings
 from ai_models import AiSettingsWorker, SettingsCheck
 from ui_controls import ModernComboBox
 
@@ -27,16 +28,17 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self._closing_result: int | None = None
 
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
         note = QtWidgets.QLabel("生成建议时，应用会向此服务发送缩放后的图片或文档开头的文字摘录。")
         note.setObjectName("MutedText")
         note.setWordWrap(True)
         layout.addWidget(note)
 
         form = QtWidgets.QFormLayout()
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(9)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.service = ModernComboBox()
         self.service.addItem("自定义")
         for label, template in SERVICE_TEMPLATES.items():
@@ -51,6 +53,7 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self.api_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
         self.api_key.setPlaceholderText("本地或无需认证的服务可留空")
         self.key_toggle = self._button("显示", self._toggle_key)
+        self.key_toggle.setProperty("ghost", True)
         self.model = ModernComboBox()
         self.model.setObjectName("AiModelCombo")
         self.model.setEditable(True)
@@ -59,25 +62,16 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self.model.setEditText(settings.model)
         self.model.lineEdit().setPlaceholderText("选择或手动输入模型名称")
         self.fetch = self._button("获取模型", lambda: self._start_request("catalog"))
+        self.fetch.setProperty("ghost", True)
         model_hint = QtWidgets.QLabel("图片需要视觉模型（Vision / VL）。文档可使用文本或视觉模型。")
         model_hint.setObjectName("MutedText")
         model_hint.setWordWrap(True)
-        self.style = ModernComboBox()
-        for value, label in NAMING_STYLES.items():
-            self.style.addItem(label, value)
-        self.style.setCurrentIndex(self.style.findData(settings.style))
-        self.custom_prompt = QtWidgets.QPlainTextEdit(settings.custom_prompt)
-        self.custom_prompt.setObjectName("AiPrompt")
-        self.custom_prompt.setPlaceholderText("例如：用中文描述主体和场景，控制在 15 字以内")
-        self.custom_prompt.setFixedHeight(86)
         self._add_field(form, "服务商模板", self.service)
         self._add_field(form, "接口类型", self.provider)
         self._add_field(form, "Base URL", self.base_url)
         self._add_field(form, "API Key", self.api_key, self.key_toggle)
         self._add_field(form, "模型名称", self.model, self.fetch)
         form.addRow("", model_hint)
-        self._add_field(form, "命名风格", self.style)
-        self.custom_label = self._add_field(form, "自定义要求", self.custom_prompt)
         layout.addLayout(form)
 
         self.feedback = QtWidgets.QLabel()
@@ -94,11 +88,14 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self.test_image.setToolTip("将程序生成的样例图片发送给模型，检查是否支持图片输入。")
         actions.addButton(self.test, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         actions.addButton(self.test_image, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        actions.layout().setSpacing(8)
         self.save = actions.addButton("保存", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
         self.save.setObjectName("PrimaryButton")
         self.save.setDefault(True)
         cancel = actions.addButton("取消", QtWidgets.QDialogButtonBox.ButtonRole.RejectRole)
         cancel.setObjectName("SecondaryButton")
+        for button in (self.save, cancel):
+            button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
@@ -109,31 +106,31 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self.base_url.textChanged.connect(self._address_changed)
         self.api_key.textChanged.connect(self._clear_feedback)
         self.model.currentTextChanged.connect(self._clear_feedback)
-        self.style.currentIndexChanged.connect(self._update_prompt)
-        self._update_prompt()
 
     @staticmethod
     def _add_field(
         form: QtWidgets.QFormLayout, text: str, field: QtWidgets.QWidget, button: QtWidgets.QPushButton | None = None
-    ) -> QtWidgets.QLabel:
+    ) -> None:
         label = QtWidgets.QLabel(text)
         label.setObjectName("FieldLabel")
         label.setBuddy(field)
         if button is None:
             form.addRow(label, field)
         else:
+            field.setFixedHeight(32)
+            button.setFixedHeight(32)
             row = QtWidgets.QHBoxLayout()
             row.setSpacing(8)
             row.addWidget(field, 1)
             row.addWidget(button)
             form.addRow(label, row)
-        return label
 
     @staticmethod
     def _button(text: str, callback) -> QtWidgets.QPushButton:
         button = QtWidgets.QPushButton(text)
         button.setObjectName("SecondaryButton")
         button.setAutoDefault(False)
+        button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         button.clicked.connect(callback)
         return button
 
@@ -175,19 +172,13 @@ class AiSettingsDialog(QtWidgets.QDialog):
         self._set_models([], self.model.currentText())
         self._clear_feedback()
 
-    def _update_prompt(self) -> None:
-        custom = self.style.currentData() == STYLE_CUSTOM
-        self.custom_label.setVisible(custom)
-        self.custom_prompt.setVisible(custom)
-
     def _current_settings(self) -> AiSettings:
-        return AiSettings(
+        return replace(
+            self.settings,
             provider=self.provider.currentData(),
             base_url=self.base_url.text().strip(),
             api_key=self.api_key.text().strip(),
             model=self.model.currentText().strip(),
-            style=self.style.currentData(),
-            custom_prompt=self.custom_prompt.toPlainText().strip(),
         )
 
     def _set_models(self, models: list[str], text: str) -> None:

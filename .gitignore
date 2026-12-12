@@ -3,3 +3,7 @@ __pycache__/
 build/
 dist/
 ai_config.json
+.agents/
+skills-lock.json
+presets.json
+app_state.json

@@ -9,9 +9,13 @@ import unicodedata
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
+
+from ai_config import NAMING_STYLES, STYLE_CHINESE
+from photo_date import capture_date
 
 
 FIND_REPLACE = "查找替换"
@@ -22,6 +26,7 @@ FILE_DATE = "插入文件日期"
 REMOVE_CHARS = "删除字符"
 AI_NAME = "AI 智能命名"
 MODES = (FIND_REPLACE, PREFIX, SUFFIX, NUMBER, FILE_DATE, REMOVE_CHARS, AI_NAME)
+
 AI_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 AI_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".log"})
 AI_DOCUMENT_EXTENSIONS = AI_TEXT_EXTENSIONS | {".docx", ".pdf"}
@@ -73,6 +78,10 @@ class RenameOptions:
     remove_start: int = 1
     remove_end: int = 1
     remove_brackets: bool = False
+    ai_style: str = STYLE_CHINESE
+    ai_custom_prompt: str = ""
+    use_regex: bool = False
+    date_prefer_exif: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,6 +113,7 @@ class SourceFile:
 class FolderContents:
     files: tuple[SourceFile, ...]
     names: Counter[str]
+    names_by_parent: Mapping[Path, Counter[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -127,30 +137,61 @@ class RenameTransactionError(RuntimeError):
     """An invalid plan or an error while applying a batch."""
 
 
-def read_folder(folder: Path) -> FolderContents:
+def _is_link(info: os.stat_result) -> bool:
+    # Windows directory junctions are mount-point reparse entries, not symbolic links.
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def read_folder(
+    folder: Path, include_subfolders: bool = False, *, file_paths: Collection[Path] | None = None,
+) -> FolderContents:
+    root = folder.absolute()
     files = []
-    names: Counter[str] = Counter()
-    for path in folder.absolute().iterdir():
-        names[path.name.lower()] += 1
-        if not _TEMPORARY_NAME.fullmatch(path.name):
+    names_by_parent: dict[Path, Counter[str]] = {}
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        # Recheck before traversing, in case a pending directory was replaced.
+        if include_subfolders and _is_link(parent.lstat()):
+            if parent == root:
+                raise OSError(f"无法递归读取链接目录：{root}")
+            continue
+        names: Counter[str] = Counter()
+        names_by_parent[parent] = names
+        for path in parent.iterdir():
+            names[path.name.lower()] += 1
+            if file_paths is not None and path not in file_paths and not include_subfolders:
+                continue
+            if _TEMPORARY_NAME.fullmatch(path.name):
+                continue
             info = path.lstat()
+            if _is_link(info):
+                continue
             if stat.S_ISREG(info.st_mode):
-                files.append(SourceFile(path, FileStamp.from_stat(info)))
-    return FolderContents(sort_files(files), names)
+                if file_paths is None or path in file_paths:
+                    files.append(SourceFile(path, FileStamp.from_stat(info)))
+            elif include_subfolders and stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+    if not include_subfolders:
+        return FolderContents(sort_files(files), names_by_parent[root])
+    return FolderContents(sort_files(files, root=root), names_by_parent[root], names_by_parent)
 
 
-def _natural_name(source: SourceFile) -> tuple:
-    name = source.path.name
+def _natural_name(name: str) -> tuple:
     parts = _NUMBER_PART.split(name.casefold())
     return tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), name
 
 
 def sort_files(
-    files: Collection[SourceFile], field: str = "name", descending: bool = False
+    files: Collection[SourceFile], field: str = "name", descending: bool = False, *, root: Path | None = None,
 ) -> tuple[SourceFile, ...]:
+    def key(source: SourceFile) -> tuple:
+        parts = source.path.relative_to(root).parts if root is not None else (source.path.name,)
+        return tuple(map(_natural_name, parts))
+
     if field == "name":
-        return tuple(sorted(files, key=_natural_name, reverse=descending))
-    ordered = sorted(files, key=_natural_name)
+        return tuple(sorted(files, key=key, reverse=descending))
+    ordered = sorted(files, key=key)
     ordered.sort(key=lambda source: getattr(source.stamp, field), reverse=descending)
     return tuple(ordered)
 
@@ -183,12 +224,39 @@ def _remove_characters(stem: str, options: RenameOptions) -> str:
     return _without_bracketed_text(stem) if options.remove_brackets else stem
 
 
+@lru_cache(maxsize=32)
+def _regex_replace(find: str, replacement: str, case_sensitive: bool) -> tuple[re.Pattern[str], str]:
+    try:
+        pattern = re.compile(find, 0 if case_sensitive else re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as error:
+        raise ValueError(f"正则表达式无效：{error}") from error
+
+    # Accept $1 and $$ alongside Python's \1 and \g<name>.
+    def convert(match: re.Match[str]) -> str:
+        token = match[0]
+        if token == "$$":
+            return "$"
+        if token.startswith("$"):
+            return rf"\g<{token[1:]}>"
+        return token
+
+    replacement = re.sub(r"\\[\s\S]|\$\$|\$[0-9]+", convert, replacement)
+    try:
+        pattern.sub(replacement, "")
+    except (re.error, IndexError, OverflowError) as error:
+        raise ValueError(f"正则替换内容无效：{error}") from error
+    return pattern, replacement
+
+
 def _target_stem(source: SourceFile, index: int, options: RenameOptions) -> str:
     stem = source.path.stem
     match options.mode:
         case "查找替换":
             if not options.find:
                 return stem
+            if options.use_regex:
+                pattern, replacement = _regex_replace(options.find, options.replacement, options.case_sensitive)
+                return pattern.sub(replacement, stem)
             if options.case_sensitive:
                 return stem.replace(options.find, options.replacement)
             pattern = re.compile(re.escape(options.find), re.IGNORECASE)
@@ -202,8 +270,10 @@ def _target_stem(source: SourceFile, index: int, options: RenameOptions) -> str:
             return f"{number}{options.separator}{stem}" if options.keep_original else number
         case "插入文件日期":
             stamp = source.stamp
-            timestamp = stamp.created_ns if options.date_use_created else stamp.modified_ns
-            date = datetime.fromtimestamp(timestamp // 1_000_000_000).date().isoformat()
+            date = capture_date(source.path, stamp) if options.date_prefer_exif else None
+            if date is None:
+                timestamp = stamp.created_ns if options.date_use_created else stamp.modified_ns
+                date = datetime.fromtimestamp(timestamp // 1_000_000_000).date().isoformat()
             return f"{stem}_{date}" if options.date_as_suffix else f"{date}_{stem}"
         case "删除字符":
             return _remove_characters(stem, options)
@@ -261,13 +331,19 @@ def _replacement_extension(value: str) -> str:
     return "." + value.strip().removeprefix(".")
 
 
+class InvalidExtensionError(ValueError):
+    """The replacement extension cannot be used in a Windows filename."""
+
+
 def validate_options(options: RenameOptions) -> None:
     if options.mode not in MODES or options.extension_mode not in EXTENSION_MODES:
         raise ValueError("无法识别改名规则或扩展名选项。")
+    if not isinstance(options.ai_style, str) or options.ai_style not in NAMING_STYLES:
+        raise ValueError("请选择有效的命名风格。")
     if options.extension_mode == EXTENSION_REPLACE:
         suffix = _replacement_extension(options.extension)
         if suffix.startswith("..") or not _valid_name(f"x{suffix}"):
-            raise ValueError("请输入有效的目标扩展名，例如 jpg 或 .jpg。")
+            raise InvalidExtensionError("请输入有效的目标扩展名，例如 jpg 或 .jpg。")
     if options.mode == REMOVE_CHARS:
         if options.remove_origin not in REMOVE_ORIGINS:
             raise ValueError("请选择有效的删除方向。")
@@ -275,28 +351,31 @@ def validate_options(options: RenameOptions) -> None:
             1 <= options.remove_start <= options.remove_end <= MAX_NAME_POSITION
         ):
             raise ValueError(f"删除位置须在 1 至 {MAX_NAME_POSITION} 之间，且起始位不能大于结束位。")
+    if options.mode == FIND_REPLACE and options.use_regex and options.find:
+        _regex_replace(options.find, options.replacement, options.case_sensitive)
 
 
 def build_preview(
     contents: FolderContents,
     options: RenameOptions,
-    excluded: Collection[str] = (),
+    excluded: Collection[str | Path] = (),
     *,
     ai_suggested_stems: Mapping[SourceFile, str] | None = None,
     manual_names: Mapping[SourceFile, str] | None = None,
 ) -> list[PreviewEntry]:
-    """Check conflicts against the folder snapshot, including directories."""
+    """Check conflicts inside each parent, using the full snapshot before filtering."""
     validate_options(options)
     entries = []
+    ai_suggested_stems = ai_suggested_stems or {}
     manual_names = manual_names or {}
-    moving: Counter[str] = Counter()
-    targets: Counter[str] = Counter()
+    moving: Counter[tuple[Path, str]] = Counter()
+    targets: Counter[tuple[Path, str]] = Counter()
     replacement = (
         _replacement_extension(options.extension) if options.extension_mode == EXTENSION_REPLACE else ""
     )
     index = 0
     for source in contents.files:
-        if source.path.name in excluded:
+        if source.path in excluded or source.path.name in excluded or str(source.path) in excluded:
             entries.append(PreviewEntry(source, source.path.name, UNCHANGED, checked=False))
             continue
 
@@ -306,10 +385,8 @@ def build_preview(
             index += 1
         else:
             if options.mode == AI_NAME:
-                stem = (ai_suggested_stems or {}).get(source) if is_ai_supported(source) else None
-                if stem is None:
-                    entries.append(PreviewEntry(source, source.path.name, UNCHANGED))
-                    continue
+                suggestion = ai_suggested_stems.get(source) if is_ai_supported(source) else None
+                stem = source.path.stem if suggestion is None else suggestion
             else:
                 try:
                     stem = _target_stem(source, index, options)
@@ -332,13 +409,16 @@ def build_preview(
             status = INVALID
         else:
             status = READY
-            moving[source.path.name.lower()] += 1
-            targets[name.lower()] += 1
+            moving[source.path.parent, source.path.name.lower()] += 1
+            targets[source.path.parent, name.lower()] += 1
         entries.append(PreviewEntry(source, name, status))
 
     for index, entry in enumerate(entries):
-        key = entry.target_name.lower()
-        if entry.status == READY and (targets[key] > 1 or contents.names[key] > moving[key]):
+        parent = entry.source.path.parent
+        name = entry.target_name.lower()
+        key = (parent, name)
+        names = contents.names_by_parent.get(parent, contents.names)
+        if entry.status == READY and (targets[key] > 1 or names[name] > moving[key]):
             entries[index] = PreviewEntry(entry.source, entry.target_name, CONFLICT)
     return entries
 
@@ -351,7 +431,7 @@ def _ensure_current(path: Path, stamp: FileStamp, *, allow_created_change: bool 
     current = FileStamp.from_stat(info)
     if allow_created_change:
         stamp = replace(stamp, created_ns=current.created_ns)
-    if not stat.S_ISREG(info.st_mode) or current != stamp:
+    if _is_link(info) or not stat.S_ISREG(info.st_mode) or current != stamp:
         raise RenameTransactionError(f"文件自上次读取后已变化：{path}")
     return current
 

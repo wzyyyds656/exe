@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from stat import S_ISREG
 from threading import Event
 
 from PySide6 import QtCore
@@ -9,6 +10,13 @@ from PySide6 import QtCore
 from ai_config import AiSettings
 from ai_worker import AiNamingWorker, AiResult
 from renamer import SourceFile
+
+
+def _source_exists(source: SourceFile) -> bool:
+    try:
+        return S_ISREG(source.path.lstat().st_mode)
+    except OSError:
+        return False
 
 
 class AiSession(QtCore.QObject):
@@ -22,6 +30,7 @@ class AiSession(QtCore.QObject):
         self.suggestions: dict[SourceFile, str] = {}
         self.errors: dict[SourceFile, str] = {}
         self.skipped: dict[SourceFile, str] = {}
+        self._retry_pending: dict[SourceFile, str] = {}
         self._thread: QtCore.QThread | None = None
         self._worker: AiNamingWorker | None = None
         self._cancelled = Event()
@@ -34,13 +43,23 @@ class AiSession(QtCore.QObject):
         self.suggestions.clear()
         self.errors.clear()
         self.skipped.clear()
+        self._retry_pending.clear()
 
-    def start(self, settings: AiSettings, sources: tuple[SourceFile, ...]) -> None:
-        if self.running or not sources:
-            return
+    def start(
+        self, settings: AiSettings, sources: tuple[SourceFile, ...], *, retry_failed: bool = False,
+    ) -> bool:
+        if self.running:
+            return False
+        if retry_failed:
+            sources = tuple(source for source in sources if source in self.errors and _source_exists(source))
+        if not sources:
+            return False
         self._cancelled = Event()
         worker = AiNamingWorker(settings, sources, self._cancelled)
-        self.clear()
+        if retry_failed:
+            self._retry_pending = {source: self.errors.pop(source) for source in sources}
+        else:
+            self.clear()
         thread = QtCore.QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.start)
@@ -53,6 +72,7 @@ class AiSession(QtCore.QObject):
         self._worker = worker
         self._thread = thread
         thread.start()
+        return True
 
     def cancel(self) -> None:
         if self.running and not self._cancelled.is_set():
@@ -68,6 +88,7 @@ class AiSession(QtCore.QObject):
     def _result(self, result: AiResult) -> None:
         if self._cancelled.is_set():
             return
+        self._retry_pending.pop(result.source, None)
         if result.error:
             self.errors[result.source] = result.error
         elif result.skipped:
@@ -79,7 +100,11 @@ class AiSession(QtCore.QObject):
     @QtCore.Slot()
     def _thread_finished(self) -> None:
         thread = self._thread
+        # Let Qt finish the worker's deferred deletion before dropping its Python reference.
+        thread.wait()
         self._thread = None
         self._worker = None
         thread.deleteLater()
+        self.errors.update(self._retry_pending)
+        self._retry_pending.clear()
         self.finished.emit(self._cancelled.is_set(), len(self.suggestions), len(self.errors), len(self.skipped))

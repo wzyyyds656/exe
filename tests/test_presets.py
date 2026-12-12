@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ai_config import STYLE_CHINESE, STYLE_CUSTOM
 from presets import PresetStore
-from renamer import EXTENSION_REPLACE, NUMBER, PREFIX, REMOVE_CHARS, REMOVE_FROM_END, RenameOptions
+from renamer import AI_NAME, EXTENSION_REPLACE, NUMBER, PREFIX, REMOVE_CHARS, REMOVE_FROM_END, RenameOptions
 
 
 class PresetStoreTests(unittest.TestCase):
@@ -38,6 +39,21 @@ class PresetStoreTests(unittest.TestCase):
         self.store.delete("模板")
         self.assertEqual(PresetStore(self.path).load(), {})
 
+    def test_ai_style_round_trip_and_legacy_defaults(self):
+        self.path.parent.mkdir()
+        legacy = {"version": 1, "presets": {"旧 AI 预设": {"mode": AI_NAME}}}
+        self.path.write_text(json.dumps(legacy), encoding="utf-8")
+        older = self.store.load()["旧 AI 预设"]
+        self.assertEqual((older.ai_style, older.ai_custom_prompt), (STYLE_CHINESE, ""))
+
+        custom = RenameOptions(
+            AI_NAME, extension_mode=EXTENSION_REPLACE, extension=".jpg",
+            ai_style=STYLE_CUSTOM, ai_custom_prompt="用中文概括主体\n长度：10 字以内",
+        )
+        self.store.save("自定义 AI", custom)
+        self.assertEqual(PresetStore(self.path).load(), {"旧 AI 预设": older, "自定义 AI": custom})
+        self.assertEqual(self.store.delete("自定义 AI"), {"旧 AI 预设": older})
+
     def test_edits_from_two_store_instances_preserve_other_presets(self):
         other = PresetStore(self.path)
         first = RenameOptions(NUMBER, start=7)
@@ -69,6 +85,7 @@ class PresetStoreTests(unittest.TestCase):
             RenameOptions(NUMBER, width=16),
             RenameOptions(REMOVE_CHARS, remove_origin=REMOVE_FROM_END, remove_start=4, remove_end=3),
             RenameOptions(PREFIX, extension_mode=EXTENSION_REPLACE, extension="/jpg"),
+            RenameOptions(AI_NAME, ai_style="unknown"),
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.store.save("模板", options)
